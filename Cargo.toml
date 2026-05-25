@@ -1,0 +1,39 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/agent-arboretum-core",
+  "crates/agent-arboretum-providers",
+  "crates/agent-arboretum-indexer",
+  "crates/agent-arboretum-cli",
+  "src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+license = "MIT"
+
+[workspace.dependencies]
+agent-arboretum-core      = { path = "crates/agent-arboretum-core" }
+agent-arboretum-providers = { path = "crates/agent-arboretum-providers" }
+agent-arboretum-indexer   = { path = "crates/agent-arboretum-indexer" }
+
+serde      = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+anyhow     = "1"
+tokio      = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
+sqlx       = { version = "0.8", default-features = false, features = ["sqlite", "runtime-tokio"] }
+clap       = { version = "4", features = ["derive"] }
+chrono     = { version = "0.4", default-features = false, features = ["serde", "clock"] }
+walkdir    = "2"
+nucleo-matcher = "0.3"
+notify     = "8"
+notify-debouncer-full = "0.5"
+tracing    = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

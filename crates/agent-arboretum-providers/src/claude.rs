@@ -1,0 +1,633 @@
+use crate::common::{
+    append_capped, stream_jsonl_lines, truncate, ts_ms, SEARCHABLE_CAP, TITLE_LEN,
+    USER_PROMPT_CAP,
+};
+use agent_arboretum_core::{Edge, EdgeKind, Node, NodeId, NodeKind, Provider, SessionMeta, ToolSummary};
+use anyhow::Result;
+use serde::Deserialize;
+use serde_json::value::RawValue;
+use std::collections::HashMap;
+use std::path::Path;
+
+/// Result of parsing a single Claude JSONL file. `pending_edges` are
+/// cross-file fork/parent references that the post-parse resolver will turn
+/// into real edges once every file has been indexed.
+#[derive(Debug, Default)]
+pub struct ClaudeParseOutput {
+    pub session: Option<SessionMeta>,
+    pub nodes: Vec<Node>,
+    pub edges: Vec<Edge>,
+    pub pending_edges: Vec<PendingEdge>,
+    /// (uuid, node_id) — every uuid seen in this file mapped to its turn.
+    pub uuid_index: Vec<(String, NodeId)>,
+    pub last_offset: u64,
+    pub lines_seen: u64,
+    pub node_count: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingEdge {
+    /// The new turn whose parent we have not yet resolved.
+    pub to_node: NodeId,
+    /// The uuid of the line that should be the parent. We look it up in the
+    /// global uuid_index after every file is parsed.
+    pub from_uuid: String,
+    pub kind: EdgeKind,
+}
+
+pub fn parse_claude_file(path: &Path, start_offset: u64) -> Result<ClaudeParseOutput> {
+    let file_path = path.to_string_lossy().into_owned();
+    let mut state = ClaudeState::new(file_path);
+    let last_offset = stream_jsonl_lines(path, start_offset, |line_start, line_end, slice| {
+        state.lines_seen += 1;
+        let ev: ClaudeRawEvent<'_> = match serde_json::from_slice(slice) {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+        state.feed(ev, line_start, line_end);
+    })?;
+    state.finalize();
+
+    Ok(ClaudeParseOutput {
+        session: state.session,
+        nodes: state.nodes,
+        edges: state.edges,
+        pending_edges: state.pending_edges,
+        uuid_index: state.uuid_index,
+        last_offset,
+        lines_seen: state.lines_seen,
+        node_count: state.node_count,
+    })
+}
+
+#[derive(Debug, Deserialize)]
+struct ClaudeRawEvent<'a> {
+    #[serde(rename = "type", default, borrow)]
+    ty: Option<&'a str>,
+    #[serde(default, borrow)]
+    uuid: Option<&'a str>,
+    #[serde(default, rename = "parentUuid", borrow)]
+    parent_uuid: Option<&'a str>,
+    #[serde(default, rename = "sessionId", borrow)]
+    session_id: Option<&'a str>,
+    #[serde(default, borrow)]
+    cwd: Option<&'a str>,
+    #[serde(default, borrow)]
+    timestamp: Option<&'a str>,
+    #[serde(default, rename = "isSidechain")]
+    is_sidechain: bool,
+    #[serde(default, rename = "isCompactSummary")]
+    is_compact_summary: bool,
+    #[serde(default, borrow)]
+    message: Option<&'a RawValue>,
+    #[serde(default, rename = "forkedFrom", borrow)]
+    forked_from: Option<&'a RawValue>,
+    #[serde(default, rename = "sourceToolAssistantUUID", borrow)]
+    source_tool_assistant_uuid: Option<&'a str>,
+    /// `toolUseResult.interrupted: true` rides on user lines that report a
+    /// cancelled tool call (user hit Esc).
+    #[serde(default, rename = "toolUseResult", borrow)]
+    tool_use_result: Option<&'a RawValue>,
+    // Session-level metadata rows:
+    #[serde(default, rename = "lastPrompt", borrow)]
+    last_prompt: Option<&'a str>,
+    #[serde(default, rename = "customTitle", borrow)]
+    custom_title: Option<&'a str>,
+    #[serde(default, rename = "aiTitle", borrow)]
+    ai_title: Option<&'a str>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ToolUseResultPeek {
+    #[serde(default)]
+    interrupted: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ForkedFromPayload<'a> {
+    #[serde(default, rename = "sessionId", borrow)]
+    session_id: Option<&'a str>,
+    #[serde(default, rename = "messageUuid", borrow)]
+    message_uuid: Option<&'a str>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MessageRaw<'a> {
+    #[serde(default, borrow)]
+    content: Option<&'a RawValue>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ContentItem<'a> {
+    #[serde(rename = "type", default, borrow)]
+    ty: Option<&'a str>,
+    #[serde(default, borrow)]
+    text: Option<&'a str>,
+    #[serde(default, borrow)]
+    name: Option<&'a str>,
+}
+
+/// Content shape used only by the search-text collector path.
+#[derive(Debug, Deserialize)]
+struct ContentItemFull {
+    #[serde(rename = "type", default)]
+    ty: Option<String>,
+    #[serde(default)]
+    text: Option<String>,
+}
+
+struct ClaudeState {
+    file_path: String,
+    session: Option<SessionMeta>,
+    nodes: Vec<Node>,
+    edges: Vec<Edge>,
+    pending_edges: Vec<PendingEdge>,
+    uuid_index: Vec<(String, NodeId)>,
+    lines_seen: u64,
+    node_count: u64,
+
+    cur_seq: u32,
+    cur: Option<TurnBuilder>,
+    last_main_parent: Option<NodeId>,
+    /// uuid → node_id for everything seen in this file. Used to attach
+    /// later assistant/tool_result lines to the right turn within the same
+    /// file.
+    uuid_to_turn: HashMap<String, NodeId>,
+}
+
+struct TurnBuilder {
+    node_id: NodeId,
+    seq: u32,
+    kind: NodeKind,
+    started_at: i64,
+    ended_at: i64,
+    byte_start: u64,
+    byte_end: u64,
+    user_prompt: Option<String>,
+    searchable_text: String,
+    tool_summary: ToolSummary,
+    cwd: Option<String>,
+    is_sidechain: bool,
+    interrupted: bool,
+    primary_uuid: String,
+    /// Parent picked from `parent_uuid` resolution. Authoritative for the
+    /// node's `parent_id` column; ignores `last_main_parent` so rewind /
+    /// sibling user turns don't get glued into a fake chain.
+    resolved_parent: Option<NodeId>,
+}
+
+impl ClaudeState {
+    fn new(file_path: String) -> Self {
+        Self {
+            file_path,
+            session: None,
+            nodes: Vec::new(),
+            edges: Vec::new(),
+            pending_edges: Vec::new(),
+            uuid_index: Vec::new(),
+            lines_seen: 0,
+            node_count: 0,
+            cur_seq: 0,
+            cur: None,
+            last_main_parent: None,
+            uuid_to_turn: HashMap::new(),
+        }
+    }
+
+    fn ensure_session(&mut self, ev: &ClaudeRawEvent<'_>, ts: i64) {
+        let Some(sid) = ev.session_id.filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let s = self.session.get_or_insert_with(|| SessionMeta {
+            session_id: sid.to_string(),
+            provider: Provider::Claude,
+            file_path: self.file_path.clone(),
+            cwd: ev.cwd.map(str::to_string),
+            forked_from_session: None,
+            ai_title: None,
+            last_prompt: None,
+            first_ts: if ts != 0 { Some(ts) } else { None },
+            last_ts: if ts != 0 { Some(ts) } else { None },
+        });
+        if s.cwd.is_none() {
+            s.cwd = ev.cwd.map(str::to_string);
+        }
+        if ts != 0 {
+            s.first_ts = Some(s.first_ts.map_or(ts, |t| t.min(ts)));
+            s.last_ts = Some(s.last_ts.map_or(ts, |t| t.max(ts)));
+        }
+    }
+
+    fn feed(&mut self, ev: ClaudeRawEvent<'_>, line_start: u64, line_end: u64) {
+        let ts = ts_ms(ev.timestamp);
+        self.ensure_session(&ev, ts);
+
+        let ty = ev.ty.unwrap_or("");
+        let maybe_uuid = ev.uuid.map(str::to_string);
+
+        match ty {
+            "user" => self.on_user(ev, ts, line_start, line_end),
+            "assistant" => self.on_assistant(ev, ts, line_end),
+            "system" | "attachment" => self.attach_to_current(ts, line_end),
+            "file-history-snapshot" | "queue-operation" | "permission-mode" | "progress"
+            | "agent-name" => {
+                // no-op for graph; we don't even index uuid for these.
+                return;
+            }
+            "custom-title" => {
+                if let (Some(s), Some(t)) = (self.session.as_mut(), ev.custom_title) {
+                    s.ai_title.get_or_insert_with(|| t.to_string());
+                }
+                return;
+            }
+            "ai-title" => {
+                if let (Some(s), Some(t)) = (self.session.as_mut(), ev.ai_title) {
+                    s.ai_title = Some(t.to_string());
+                }
+                return;
+            }
+            "last-prompt" => {
+                if let (Some(s), Some(t)) = (self.session.as_mut(), ev.last_prompt) {
+                    s.last_prompt = Some(t.to_string());
+                }
+                return;
+            }
+            _ => self.attach_to_current(ts, line_end),
+        }
+
+        if let Some(uuid) = maybe_uuid {
+            self.record_uuid(uuid);
+        }
+    }
+
+    fn record_uuid(&mut self, uuid: String) {
+        let target = self
+            .cur
+            .as_ref()
+            .map(|b| b.node_id.clone())
+            .or_else(|| self.last_main_parent.clone());
+        if let Some(node_id) = target {
+            self.uuid_to_turn.insert(uuid.clone(), node_id.clone());
+            self.uuid_index.push((uuid, node_id));
+        }
+    }
+
+    fn attach_to_current(&mut self, ts: i64, line_end: u64) {
+        if let Some(b) = self.cur.as_mut() {
+            if ts != 0 {
+                b.ended_at = ts;
+            }
+            b.byte_end = line_end;
+        }
+    }
+
+    fn message_content_kind(
+        msg: Option<&RawValue>,
+    ) -> (ContentKind, Option<String>, ToolSummary) {
+        let mut summary = ToolSummary::default();
+        let Some(raw) = msg else {
+            return (ContentKind::Empty, None, summary);
+        };
+        let Ok(MessageRaw { content }) = serde_json::from_str::<MessageRaw<'_>>(raw.get()) else {
+            return (ContentKind::Empty, None, summary);
+        };
+        let Some(content) = content else {
+            return (ContentKind::Empty, None, summary);
+        };
+        // Try the easy case first: string content.
+        if let Ok(s) = serde_json::from_str::<String>(content.get()) {
+            return (ContentKind::Text, Some(s), summary);
+        }
+        // Array of content items.
+        let Ok(items) = serde_json::from_str::<Vec<ContentItem<'_>>>(content.get()) else {
+            return (ContentKind::Empty, None, summary);
+        };
+        let mut has_tool_result = false;
+        let mut has_user_input = false;
+        let mut has_thinking = false;
+        let mut text_buf = String::new();
+        for item in &items {
+            match item.ty.unwrap_or("") {
+                "tool_result" => has_tool_result = true,
+                "text" => {
+                    has_user_input = true;
+                    if let Some(t) = item.text {
+                        if !text_buf.is_empty() {
+                            text_buf.push('\n');
+                        }
+                        text_buf.push_str(t);
+                    }
+                }
+                "image" => has_user_input = true,
+                "tool_use" => {
+                    summary.bump(item.name.unwrap_or("tool_use"));
+                }
+                "thinking" => has_thinking = true,
+                _ => {}
+            }
+        }
+        // Classify the user-message shape:
+        //   - tool_result only          → tool-result continuation of the
+        //                                  current assistant turn
+        //   - text present               → real new user turn
+        //   - image only (no text)       → ALSO tool-result continuation
+        //                                  (e.g. PDF pages Claude returns
+        //                                  inline alongside a Read result —
+        //                                  it isn't a new user prompt)
+        //   - nothing meaningful         → Empty
+        let kind = if has_tool_result && !has_user_input {
+            ContentKind::ToolResult
+        } else if !text_buf.is_empty() {
+            ContentKind::Text
+        } else if has_user_input {
+            ContentKind::ToolResult
+        } else if has_thinking || summary.total() > 0 {
+            ContentKind::Text
+        } else {
+            ContentKind::Empty
+        };
+        let text = if text_buf.is_empty() {
+            None
+        } else {
+            Some(text_buf)
+        };
+        (kind, text, summary)
+    }
+
+    fn on_user(&mut self, ev: ClaudeRawEvent<'_>, ts: i64, line_start: u64, line_end: u64) {
+        let uuid = ev.uuid.map(str::to_string);
+        let parent_uuid = ev.parent_uuid.map(str::to_string);
+        let is_sidechain = ev.is_sidechain;
+        let is_compact_summary = ev.is_compact_summary;
+        let forked_from = ev.forked_from.and_then(parse_forked_from);
+        let (kind, text, _) = Self::message_content_kind(ev.message);
+
+        // agent-arboretum injects its own `<task-notification>...` text into the user
+        // role when a background task it spawned finishes. This isn't a real
+        // user prompt — treat it as continuation of the current turn so it
+        // doesn't litter the graph with one-off branches.
+        let looks_like_task_notification = text
+            .as_deref()
+            .map(|t| t.trim_start().starts_with("<task-notification>"))
+            .unwrap_or(false);
+
+        if matches!(kind, ContentKind::ToolResult) || looks_like_task_notification {
+            self.attach_to_current(ts, line_end);
+            // Surface tool-result interruption (Esc mid-call) onto the current
+            // turn so the node can render an INTERRUPTED badge.
+            if let Some(raw) = ev.tool_use_result {
+                if let Ok(p) = serde_json::from_str::<ToolUseResultPeek>(raw.get()) {
+                    if p.interrupted.unwrap_or(false) {
+                        if let Some(b) = self.cur.as_mut() {
+                            b.interrupted = true;
+                        }
+                    }
+                }
+            }
+            if let Some(u) = uuid {
+                self.record_uuid(u);
+            }
+            return;
+        }
+
+        // Real user prompt — boundary. Flush whatever is in progress.
+        self.flush_turn();
+
+        let node_id = NodeId::new(Provider::Claude, &self.require_session_id(), self.cur_seq);
+        let user_prompt = text.map(|s| truncate(&s, USER_PROMPT_CAP));
+        let kind_node = if is_compact_summary {
+            NodeKind::CompactBoundary
+        } else {
+            NodeKind::Turn
+        };
+        let primary_uuid = uuid.clone().unwrap_or_default();
+
+        let initial_search = collect_search_text(ev.message);
+        self.cur = Some(TurnBuilder {
+            node_id: node_id.clone(),
+            seq: self.cur_seq,
+            kind: kind_node,
+            started_at: ts,
+            ended_at: ts,
+            byte_start: line_start,
+            byte_end: line_end,
+            user_prompt,
+            searchable_text: initial_search,
+            tool_summary: ToolSummary::default(),
+            cwd: ev.cwd.map(str::to_string),
+            is_sidechain,
+            interrupted: false,
+            primary_uuid: primary_uuid.clone(),
+            resolved_parent: None,
+        });
+
+        // Edge resolution. parent_uuid is the ONLY source of truth: if it's
+        // absent the turn is a true root (Claude rewind creates these — two
+        // user prompts in the same session that share no ancestor). We must
+        // not fall back to "last turn we saw" because that fabricates a
+        // parent-child link where none exists.
+        let is_first_turn = self.cur_seq == 0;
+        let mut resolved_parent: Option<NodeId> = None;
+        if let Some((src_session, src_uuid)) = forked_from.filter(|_| is_first_turn) {
+            if let Some(s) = self.session.as_mut() {
+                s.forked_from_session.get_or_insert(src_session);
+            }
+            self.pending_edges.push(PendingEdge {
+                to_node: node_id.clone(),
+                from_uuid: src_uuid,
+                kind: EdgeKind::Fork,
+            });
+        } else if is_sidechain {
+            let from = ev
+                .source_tool_assistant_uuid
+                .or(parent_uuid.as_deref())
+                .map(str::to_string);
+            if let Some(from_uuid) = from {
+                if let Some(parent_node) = self.uuid_to_turn.get(&from_uuid).cloned() {
+                    self.edges.push(Edge {
+                        from: parent_node.clone(),
+                        to: node_id.clone(),
+                        kind: EdgeKind::Sidechain,
+                        metadata: serde_json::Value::Null,
+                    });
+                    resolved_parent = Some(parent_node);
+                } else {
+                    self.pending_edges.push(PendingEdge {
+                        to_node: node_id.clone(),
+                        from_uuid,
+                        kind: EdgeKind::Sidechain,
+                    });
+                }
+            }
+        } else if let Some(p) = parent_uuid.as_deref() {
+            if let Some(parent_node) = self.uuid_to_turn.get(p).cloned() {
+                self.edges.push(Edge {
+                    from: parent_node.clone(),
+                    to: node_id.clone(),
+                    kind: EdgeKind::Sequential,
+                    metadata: serde_json::Value::Null,
+                });
+                resolved_parent = Some(parent_node);
+            } else {
+                self.pending_edges.push(PendingEdge {
+                    to_node: node_id.clone(),
+                    from_uuid: p.to_string(),
+                    kind: EdgeKind::Sequential,
+                });
+            }
+        }
+        if let Some(b) = self.cur.as_mut() {
+            b.resolved_parent = resolved_parent;
+        }
+
+        if let Some(u) = uuid {
+            self.uuid_to_turn.insert(u.clone(), node_id.clone());
+            self.uuid_index.push((u, node_id.clone()));
+        }
+    }
+
+    fn on_assistant(&mut self, ev: ClaudeRawEvent<'_>, ts: i64, line_end: u64) {
+        let (_kind, _text, summary) = Self::message_content_kind(ev.message);
+        if let Some(b) = self.cur.as_mut() {
+            let extra = collect_search_text(ev.message);
+            if !extra.is_empty() {
+                append_capped(&mut b.searchable_text, &extra, SEARCHABLE_CAP);
+            }
+            for (name, count) in &summary.counts {
+                for _ in 0..*count {
+                    b.tool_summary.bump(name);
+                }
+            }
+            if ts != 0 {
+                b.ended_at = ts;
+            }
+            b.byte_end = line_end;
+        }
+        if let Some(u) = ev.uuid.map(str::to_string) {
+            self.record_uuid(u);
+        }
+    }
+
+    fn flush_turn(&mut self) {
+        let Some(b) = self.cur.take() else {
+            return;
+        };
+        let session_id = self.require_session_id();
+        let title = b
+            .user_prompt
+            .as_deref()
+            .map(|s| truncate(s, TITLE_LEN))
+            .unwrap_or_else(|| format!("turn {}", b.seq));
+        let node = Node {
+            id: b.node_id.clone(),
+            provider: Provider::Claude,
+            session_id: session_id.clone(),
+            seq: b.seq,
+            parent: b.resolved_parent.clone().filter(|_| !b.is_sidechain),
+            kind: b.kind,
+            title,
+            user_prompt: b.user_prompt,
+            started_at: b.started_at,
+            ended_at: b.ended_at,
+            cwd: b
+                .cwd
+                .or_else(|| self.session.as_ref().and_then(|s| s.cwd.clone())),
+            is_sidechain: b.is_sidechain,
+            interrupted: b.interrupted,
+            is_live: false,
+            file_path: self.file_path.clone(),
+            byte_start: b.byte_start,
+            byte_end: b.byte_end,
+            tool_summary: b.tool_summary,
+            searchable_text: b.searchable_text,
+        };
+        if !b.is_sidechain {
+            self.last_main_parent = Some(b.node_id.clone());
+        }
+        if !b.primary_uuid.is_empty() {
+            self.uuid_to_turn
+                .insert(b.primary_uuid.clone(), b.node_id.clone());
+        }
+        self.cur_seq = self.cur_seq.saturating_add(1);
+        if let Some(s) = self.session.as_mut() {
+            if node.started_at != 0 {
+                s.first_ts = Some(
+                    s.first_ts
+                        .map_or(node.started_at, |t| t.min(node.started_at)),
+                );
+                s.last_ts = Some(s.last_ts.map_or(node.ended_at, |t| t.max(node.ended_at)));
+            }
+        }
+        self.nodes.push(node);
+        self.node_count += 1;
+    }
+
+    fn require_session_id(&self) -> String {
+        self.session
+            .as_ref()
+            .map(|s| s.session_id.clone())
+            .unwrap_or_else(|| "unknown".into())
+    }
+
+    fn finalize(&mut self) {
+        self.flush_turn();
+        // The chronologically-last *main-chain Turn* (not a sidechain branch,
+        // not a CompactBoundary) is the tip the CLI's `claude --resume` will
+        // land on. Mark it so dead leaves from rewind become visually
+        // distinguishable.
+        if let Some(n) = self.nodes.iter_mut().rev().find(|n| {
+            matches!(n.kind, NodeKind::Turn) && !n.is_sidechain
+        }) {
+            n.is_live = true;
+        }
+        // Promote the last meaningful user_prompt into the session if missing.
+        if let Some(s) = self.session.as_mut() {
+            if s.last_prompt.is_none() {
+                if let Some(n) = self.nodes.iter().rev().find(|n| n.user_prompt.is_some()) {
+                    s.last_prompt = n.user_prompt.clone();
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ContentKind {
+    Empty,
+    Text,
+    ToolResult,
+}
+
+/// Pulls user/assistant prose out of a Claude message — `text` content items
+/// and bare string content. Tool calls and tool results are intentionally
+/// excluded so search matches conversation, not shell noise.
+fn collect_search_text(msg: Option<&RawValue>) -> String {
+    let Some(raw) = msg else { return String::new() };
+    let Ok(m) = serde_json::from_str::<MessageRaw<'_>>(raw.get()) else {
+        return String::new();
+    };
+    let Some(content) = m.content else {
+        return String::new();
+    };
+    if let Ok(items) = serde_json::from_str::<Vec<ContentItemFull>>(content.get()) {
+        let mut out = String::new();
+        for item in items {
+            if item.ty.as_deref() == Some("text") {
+                if let Some(t) = item.text {
+                    if !out.is_empty() {
+                        out.push('\n');
+                    }
+                    out.push_str(&t);
+                }
+            }
+        }
+        return out;
+    }
+    // Bare string content (typical for a user's first prompt).
+    serde_json::from_str::<String>(content.get()).unwrap_or_default()
+}
+
+fn parse_forked_from(raw: &RawValue) -> Option<(String, String)> {
+    let p: ForkedFromPayload<'_> = serde_json::from_str(raw.get()).ok()?;
+    Some((p.session_id?.to_string(), p.message_uuid?.to_string()))
+}
