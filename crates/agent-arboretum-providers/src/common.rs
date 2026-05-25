@@ -5,7 +5,7 @@
 use anyhow::{Context, Result};
 use chrono::DateTime;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Seek, SeekFrom};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 pub const SEARCHABLE_CAP: usize = 16 * 1024;
@@ -99,6 +99,19 @@ fn read_line_capped<R: BufRead>(
         }
     }
     Ok((consumed, truncated))
+}
+
+/// Open `path`, seek to `byte_start`, and read up to `byte_end - byte_start`
+/// bytes into a fresh buffer. The read is best-effort: if the file is shorter
+/// than `byte_end`, the buffer is truncated to what was actually read.
+pub fn read_byte_range(path: &Path, byte_start: u64, byte_end: u64) -> Result<Vec<u8>> {
+    let mut f = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    f.seek(SeekFrom::Start(byte_start))?;
+    let len = byte_end.saturating_sub(byte_start) as usize;
+    let mut buf = vec![0u8; len];
+    let read = f.read(&mut buf)?;
+    buf.truncate(read);
+    Ok(buf)
 }
 
 /// Parse an RFC3339 timestamp to milliseconds-since-epoch; 0 on miss.

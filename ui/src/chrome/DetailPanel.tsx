@@ -1,5 +1,11 @@
 import { useQuery } from "@tanstack/react-query";
-import { api, type NodeView, type TreeSession, type TreeView } from "../api/tauri";
+import {
+  api,
+  type NodeView,
+  type SessionView,
+  type TreeSession,
+  type TreeView,
+} from "../api/tauri";
 import { ActionsBar } from "../actions/ActionsBar";
 import { CompressedView } from "../detail/CompressedView";
 import { DetailTabs } from "../detail/DetailTabs";
@@ -52,29 +58,8 @@ export function DetailPanel() {
   }
 
   const tree = treeQ.data;
-
-  // Resolve the selected node from either view (session view nodes aren't
-  // always in the tree view's snapshot during a refetch, and vice-versa).
-  const selectedNode: NodeView | null = selectedNodeId
-    ? (sessionQ.data?.nodes.find((n) => n.id === selectedNodeId) ??
-        tree?.nodes.find((n) => n.id === selectedNodeId) ??
-        null)
-    : null;
-  // Resolve the owning session's metadata for ActionsBar.
-  const nodeSession: TreeSession | null = selectedNode
-    ? (tree?.sessions.find((s) => s.session_id === selectedNode.session_id) ??
-        (sessionQ.data && sessionQ.data.session_id === selectedNode.session_id
-          ? {
-              session_id: sessionQ.data.session_id,
-              provider: sessionQ.data.provider,
-              title: sessionQ.data.title,
-              cwd: sessionQ.data.cwd,
-              file_path: sessionQ.data.file_path,
-              forked_from_session: sessionQ.data.forked_from_session,
-            }
-          : null) ??
-        null)
-    : null;
+  const selectedNode = findNodeAcrossViews(selectedNodeId, sessionQ.data, tree);
+  const nodeSession = findOwningSession(selectedNode, sessionQ.data, tree);
 
   // ── node selected ────────────────────────────────────────────────
   if (selectedNode && nodeSession) {
@@ -163,6 +148,44 @@ export function DetailPanel() {
       />
     </div>
   );
+}
+
+/// Look the selected node up in whichever view currently holds it. During a
+/// refetch the two views may be momentarily out of sync, so we try both.
+function findNodeAcrossViews(
+  id: string | null,
+  session: SessionView | undefined,
+  tree: TreeView | undefined,
+): NodeView | null {
+  if (!id) return null;
+  return (
+    session?.nodes.find((n) => n.id === id) ??
+    tree?.nodes.find((n) => n.id === id) ??
+    null
+  );
+}
+
+/// Find the TreeSession a node belongs to. Falls back to synthesising one
+/// from the SessionView when the tree view doesn't yet have it.
+function findOwningSession(
+  node: NodeView | null,
+  session: SessionView | undefined,
+  tree: TreeView | undefined,
+): TreeSession | null {
+  if (!node) return null;
+  const fromTree = tree?.sessions.find((s) => s.session_id === node.session_id);
+  if (fromTree) return fromTree;
+  if (session && session.session_id === node.session_id) {
+    return {
+      session_id: session.session_id,
+      provider: session.provider,
+      title: session.title,
+      cwd: session.cwd,
+      file_path: session.file_path,
+      forked_from_session: session.forked_from_session,
+    };
+  }
+  return null;
 }
 
 function liveNodesForTree(

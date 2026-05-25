@@ -21,7 +21,7 @@ pub struct ScanResult {
     pub pending_resolved: usize,
 }
 
-pub fn collect_jsonl(roots: &[PathBuf]) -> Vec<PathBuf> {
+fn collect_jsonl(roots: &[PathBuf]) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for p in roots {
         if p.is_file() {

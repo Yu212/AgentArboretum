@@ -1,7 +1,11 @@
 use crate::state::AppState;
-use agent_arboretum_core::{Provider, SessionRow};
+use agent_arboretum_core::{NodeLocation, NodeRow, Provider, SearchHit, SessionRow, Store};
+use agent_arboretum_providers::{
+    build_tool_trace, read_byte_range, read_compaction, read_transcript, CompactBeforeMessage,
+    ToolEvent, TranscriptEvent,
+};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::process::Command;
 use tauri::State;
@@ -157,8 +161,7 @@ pub async fn list_trees(
 
     // Group sessions by their tree_id (the effective root each one rolls up
     // into).
-    let mut groups: std::collections::HashMap<String, Vec<SessionRow>> =
-        std::collections::HashMap::new();
+    let mut groups: HashMap<String, Vec<SessionRow>> = HashMap::new();
     for s in &rows {
         let tid = tree_id_for(&by_id, &s.session_id);
         groups.entry(tid).or_default().push(s.clone());
@@ -378,17 +381,7 @@ pub async fn get_session_view(
     })
 }
 
-fn node_row_to_view(n: agent_arboretum_core::NodeRow, session_id: String) -> NodeView {
-    let tools = n
-        .tool_summary_json
-        .as_deref()
-        .and_then(|s| serde_json::from_str::<ToolSummaryShape>(s).ok())
-        .map(|t| {
-            let mut v: Vec<(String, u32)> = t.counts.into_iter().collect();
-            v.sort_by(|a, b| b.1.cmp(&a.1));
-            v
-        })
-        .unwrap_or_default();
+fn node_row_to_view(n: NodeRow, session_id: String) -> NodeView {
     NodeView {
         id: n.id,
         // Prefer the full user_prompt; the truncated `title` is a fallback
@@ -401,9 +394,26 @@ fn node_row_to_view(n: agent_arboretum_core::NodeRow, session_id: String) -> Nod
         interrupted: n.interrupted,
         is_live: n.is_live,
         started_at: n.started_at,
-        tools,
+        tools: parse_tool_summary(n.tool_summary_json.as_deref()),
         session_id,
     }
+}
+
+/// Decode the tool_summary_json blob into a list sorted by count (descending)
+/// so the UI can render top-N badges directly. Returns empty on missing /
+/// malformed JSON.
+fn parse_tool_summary(json: Option<&str>) -> Vec<(String, u32)> {
+    #[derive(Deserialize)]
+    struct Shape {
+        #[serde(default)]
+        counts: BTreeMap<String, u32>,
+    }
+    let mut v: Vec<(String, u32)> = json
+        .and_then(|s| serde_json::from_str::<Shape>(s).ok())
+        .map(|t| t.counts.into_iter().collect())
+        .unwrap_or_default();
+    v.sort_by(|a, b| b.1.cmp(&a.1));
+    v
 }
 
 /// All session_ids in the tree rooted at `tree_id`, root first, BFS.
@@ -426,18 +436,13 @@ fn tree_session_ids(sessions: &[SessionRow], tree_id: &str) -> Vec<String> {
 
 /// Build a quick index from session_id → SessionRow. Used by callers that
 /// need to walk the forked_from_session chain repeatedly.
-fn session_index(
-    sessions: &[SessionRow],
-) -> std::collections::HashMap<&str, &SessionRow> {
+fn session_index(sessions: &[SessionRow]) -> HashMap<&str, &SessionRow> {
     sessions.iter().map(|s| (s.session_id.as_str(), s)).collect()
 }
 
 /// Climb `forked_from_session` until we hit a session whose parent isn't
 /// indexed — that's the tree's root.
-fn tree_id_for(
-    by_id: &std::collections::HashMap<&str, &SessionRow>,
-    session_id: &str,
-) -> String {
+fn tree_id_for(by_id: &HashMap<&str, &SessionRow>, session_id: &str) -> String {
     let mut cur = session_id.to_string();
     while let Some(row) = by_id.get(cur.as_str()) {
         match &row.forked_from_session {
@@ -451,10 +456,7 @@ fn tree_id_for(
 /// Fetch a node's `NodeLocation` or return a UI-friendly error if it's not
 /// indexed. Saves the `.await.map_err(to_err)?.ok_or_else(...)?` boilerplate
 /// in every per-node command.
-async fn require_node_loc(
-    store: &agent_arboretum_core::Store,
-    node_id: &str,
-) -> Result<agent_arboretum_core::NodeLocation, String> {
+async fn require_node_loc(store: &Store, node_id: &str) -> Result<NodeLocation, String> {
     store
         .node_location(node_id)
         .await
@@ -471,12 +473,6 @@ fn require_session<'a>(
         .iter()
         .find(|s| s.session_id == session_id)
         .ok_or_else(|| format!("session not found: {session_id}"))
-}
-
-#[derive(Debug, Deserialize)]
-struct ToolSummaryShape {
-    #[serde(default)]
-    counts: std::collections::BTreeMap<String, u32>,
 }
 
 // ============================================================================
@@ -497,8 +493,8 @@ pub struct NodeDetail {
     pub file_path: String,
     pub byte_start: u64,
     pub byte_end: u64,
-    pub events: Vec<agent_arboretum_providers::TranscriptEvent>,
-    pub tools: Vec<agent_arboretum_providers::ToolEvent>,
+    pub events: Vec<TranscriptEvent>,
+    pub tools: Vec<ToolEvent>,
 }
 
 #[tauri::command]
@@ -511,13 +507,13 @@ pub async fn get_node(
     let file_path = loc.file_path.clone();
     let byte_start = loc.byte_start;
     let byte_end = loc.byte_end;
-    let events: Vec<agent_arboretum_providers::TranscriptEvent> = tokio::task::spawn_blocking(move || {
-        agent_arboretum_providers::read_transcript(Path::new(&file_path), provider, byte_start, byte_end)
+    let events: Vec<TranscriptEvent> = tokio::task::spawn_blocking(move || {
+        read_transcript(Path::new(&file_path), provider, byte_start, byte_end)
     })
     .await
     .map_err(to_err)?
     .map_err(to_err)?;
-    let tools = agent_arboretum_providers::build_tool_trace(&events);
+    let tools = build_tool_trace(&events);
     Ok(NodeDetail {
         id: node_id,
         provider: loc.provider,
@@ -541,7 +537,7 @@ pub struct CompactionResult {
     pub node_id: String,
     pub provider: String,
     pub summary: String,
-    pub before_messages: Vec<agent_arboretum_providers::CompactBeforeMessage>,
+    pub before_messages: Vec<CompactBeforeMessage>,
     pub after_node_id: Option<String>,
 }
 
@@ -559,7 +555,7 @@ pub async fn get_compaction(
     let byte_start = loc.byte_start;
     let byte_end = loc.byte_end;
     let detail = tokio::task::spawn_blocking(move || {
-        agent_arboretum_providers::read_compaction(Path::new(&file_path), provider, byte_start, byte_end)
+        read_compaction(Path::new(&file_path), provider, byte_start, byte_end)
     })
     .await
     .map_err(to_err)?
@@ -816,7 +812,7 @@ pub async fn search(
     query: String,
     limit: Option<u32>,
     session_scope: Option<Vec<String>>,
-) -> Result<Vec<agent_arboretum_core::SearchHit>, String> {
+) -> Result<Vec<SearchHit>, String> {
     let g = state.searcher.read().await;
     let scope: Option<HashSet<String>> = session_scope.map(|v| v.into_iter().collect());
     Ok(g.search(&query, limit.unwrap_or(50) as usize, scope.as_ref()))
@@ -831,19 +827,13 @@ pub async fn get_raw_segment(
     let path = loc.file_path.clone();
     let start = loc.byte_start;
     let end = loc.byte_end;
-    let out = tokio::task::spawn_blocking(move || -> Result<String, std::io::Error> {
-        use std::io::{Read, Seek, SeekFrom};
-        let mut f = std::fs::File::open(&path)?;
-        f.seek(SeekFrom::Start(start))?;
-        let mut buf = vec![0u8; end.saturating_sub(start) as usize];
-        let read = f.read(&mut buf)?;
-        buf.truncate(read);
-        Ok(String::from_utf8_lossy(&buf).into_owned())
+    let bytes = tokio::task::spawn_blocking(move || {
+        read_byte_range(Path::new(&path), start, end)
     })
     .await
     .map_err(to_err)?
     .map_err(to_err)?;
-    Ok(out)
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn parse_provider(s: &str) -> Result<Provider, String> {

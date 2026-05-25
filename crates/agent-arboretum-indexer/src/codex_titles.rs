@@ -11,7 +11,7 @@ use std::str::FromStr;
 /// Looks for `state_*.sqlite` next to `~/.codex` and copies non-empty
 /// `threads.title` values into our `sessions.ai_title` for matching ids.
 /// Existing `ai_title` values are NOT overwritten.
-pub async fn import_codex_titles(store: &Store) -> Result<usize> {
+pub(crate) async fn import_codex_titles(store: &Store) -> Result<usize> {
     let Some(home) = std::env::var_os("HOME") else {
         return Ok(0);
     };

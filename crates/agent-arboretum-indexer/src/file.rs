@@ -17,7 +17,7 @@ pub enum IndexFileOutcome {
 
 /// Provider is inferred from the JSONL's path. Codex writes under
 /// `~/.codex/sessions/`, Claude under `~/.claude/projects/`.
-pub fn detect_provider(path: &Path) -> Option<Provider> {
+fn detect_provider(path: &Path) -> Option<Provider> {
     let s = path.to_string_lossy();
     if s.contains("/.codex/sessions/") {
         Some(Provider::Codex)

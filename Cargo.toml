@@ -4,7 +4,6 @@ members = [
   "crates/agent-arboretum-core",
   "crates/agent-arboretum-providers",
   "crates/agent-arboretum-indexer",
-  "crates/agent-arboretum-cli",
   "src-tauri",
 ]
 
@@ -24,7 +23,6 @@ serde_json = { version = "1", features = ["raw_value"] }
 anyhow     = "1"
 tokio      = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
 sqlx       = { version = "0.8", default-features = false, features = ["sqlite", "runtime-tokio"] }
-clap       = { version = "4", features = ["derive"] }
 chrono     = { version = "0.4", default-features = false, features = ["serde", "clock"] }
 walkdir    = "2"
 nucleo-matcher = "0.3"

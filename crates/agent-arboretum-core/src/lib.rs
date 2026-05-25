@@ -6,4 +6,4 @@ pub use model::{
     Edge, EdgeKind, Node, NodeId, NodeKind, Provider, SessionMeta, ToolSummary,
 };
 pub use searcher::{SearchHit, Searcher};
-pub use store::{NodeLocation, NodeRow, SessionRow, Stats, Store};
+pub use store::{NodeLocation, NodeRow, SessionRow, Store};

@@ -1,4 +1,4 @@
-use crate::model::{Edge, Node, NodeKind, Provider, SessionMeta};
+use crate::model::{Edge, Node, Provider, SessionMeta};
 use anyhow::{Context, Result};
 use sqlx::sqlite::{
     SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous,
@@ -149,15 +149,6 @@ pub struct NodeRow {
     pub started_at: Option<i64>,
     pub tool_summary_json: Option<String>,
     pub user_prompt: Option<String>,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct Stats {
-    pub files: i64,
-    pub sessions: i64,
-    pub nodes: i64,
-    pub edges: i64,
-    pub orphans: i64,
 }
 
 #[derive(Clone)]
@@ -593,26 +584,4 @@ ON CONFLICT(from_id, to_id, kind) DO UPDATE SET
             .collect())
     }
 
-    pub async fn stats(&self) -> Result<Stats> {
-        let row = sqlx::query(
-            r#"
-SELECT
-  (SELECT COUNT(*) FROM files)    AS files,
-  (SELECT COUNT(*) FROM sessions) AS sessions,
-  (SELECT COUNT(*) FROM nodes)    AS nodes,
-  (SELECT COUNT(*) FROM edges)    AS edges,
-  (SELECT COUNT(*) FROM nodes WHERE parent_id IS NULL AND kind = ?1) AS orphans
-"#,
-        )
-        .bind(NodeKind::Turn.as_str())
-        .fetch_one(&self.pool)
-        .await?;
-        Ok(Stats {
-            files: row.get(0),
-            sessions: row.get(1),
-            nodes: row.get(2),
-            edges: row.get(3),
-            orphans: row.get(4),
-        })
-    }
 }
