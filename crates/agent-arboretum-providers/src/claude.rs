@@ -2,7 +2,9 @@ use crate::common::{
     append_capped, stream_jsonl_lines, truncate, ts_ms, SEARCHABLE_CAP, TITLE_LEN,
     USER_PROMPT_CAP,
 };
-use agent_arboretum_core::{Edge, EdgeKind, Node, NodeId, NodeKind, Provider, SessionMeta, ToolSummary};
+use agent_arboretum_core::{
+    Edge, EdgeKind, Node, NodeId, NodeKind, Provider, SessionMeta, TokenUsage, ToolSummary,
+};
 use anyhow::Result;
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -136,6 +138,27 @@ struct ContentItemFull {
     text: Option<String>,
 }
 
+/// Assistant message shape for pulling out `model` + `usage`.
+#[derive(Debug, Deserialize)]
+struct MessageMeta {
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    usage: Option<UsageRaw>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct UsageRaw {
+    #[serde(default)]
+    input_tokens: u32,
+    #[serde(default)]
+    cache_creation_input_tokens: u32,
+    #[serde(default)]
+    cache_read_input_tokens: u32,
+    #[serde(default)]
+    output_tokens: u32,
+}
+
 struct ClaudeState {
     file_path: String,
     session: Option<SessionMeta>,
@@ -178,6 +201,8 @@ struct TurnBuilder {
     /// node's `parent_id` column; ignores `last_main_parent` so rewind /
     /// sibling user turns don't get glued into a fake chain.
     resolved_parent: Option<NodeId>,
+    /// Accumulated token usage from this turn's assistant message(s).
+    token_usage: Option<TokenUsage>,
 }
 
 impl ClaudeState {
@@ -463,6 +488,7 @@ impl ClaudeState {
             interrupted: false,
             primary_uuid: primary_uuid.clone(),
             resolved_parent: None,
+            token_usage: None,
         });
 
         // Edge resolution. parent_uuid is the ONLY source of truth: if it's
@@ -542,6 +568,7 @@ impl ClaudeState {
 
     fn on_assistant(&mut self, ev: ClaudeRawEvent<'_>, ts: i64, line_end: u64, is_fork_copy: bool) {
         let (_kind, _text, summary) = Self::message_content_kind(ev.message);
+        let usage = parse_assistant_usage(ev.message);
         if let Some(b) = self.cur.as_mut() {
             let extra = collect_search_text(ev.message);
             if !extra.is_empty() {
@@ -551,6 +578,15 @@ impl ClaudeState {
                 for _ in 0..*count {
                     b.tool_summary.bump(name);
                 }
+            }
+            // A turn can have several assistant messages (tool loops). Sum the
+            // output across them; take input/cached/context from the latest
+            // since its prompt reflects the full context at that point.
+            if let Some(u) = usage {
+                let acc = b.token_usage.get_or_insert_with(TokenUsage::default);
+                let prev_output = acc.output;
+                *acc = u;
+                acc.output += prev_output;
             }
             if ts != 0 {
                 b.ended_at = ts;
@@ -593,6 +629,7 @@ impl ClaudeState {
             byte_start: b.byte_start,
             byte_end: b.byte_end,
             tool_summary: b.tool_summary,
+            token_usage: b.token_usage,
             searchable_text: b.searchable_text,
         };
         if !b.is_sidechain {
@@ -642,6 +679,10 @@ impl ClaudeState {
                 }
             }
         }
+        // NOTE: Claude's JSONL records no context window (and the model id
+        // doesn't distinguish the 200k vs 1M variants), so `context_window`
+        // stays 0 and the UI shows the absolute context size rather than a
+        // misleading percentage.
     }
 }
 
@@ -650,6 +691,36 @@ enum ContentKind {
     Empty,
     Text,
     ToolResult,
+}
+
+/// Normalise a Claude assistant `message.usage` into our provider-agnostic
+/// `TokenUsage`. The Messages API is stateless, so each call re-sends the
+/// whole conversation: `input_tokens + cache_creation + cache_read` is the
+/// full prompt, and `cache_read` is the portion served cheaply from cache.
+/// `context_used` is the turn-end occupancy (prompt + this call's output).
+fn parse_assistant_usage(msg: Option<&RawValue>) -> Option<TokenUsage> {
+    let raw = msg?;
+    let meta: MessageMeta = serde_json::from_str(raw.get()).ok()?;
+    let u = meta.usage?;
+    let input = u.input_tokens + u.cache_creation_input_tokens;
+    let cached = u.cache_read_input_tokens;
+    Some(TokenUsage {
+        input,
+        cached,
+        output: u.output_tokens,
+        context_used: input + cached + u.output_tokens,
+        context_window: claude_context_window(meta.model.as_deref()),
+    })
+}
+
+/// Claude's JSONL doesn't record the context window and the model id doesn't
+/// distinguish the 200k vs 1M variants (1M is a request-time beta). Haiku is
+/// always 200k; everything else we assume 1M.
+fn claude_context_window(model: Option<&str>) -> u32 {
+    match model {
+        Some(m) if m.contains("haiku") => 200_000,
+        _ => 1_000_000,
+    }
 }
 
 /// Pulls user/assistant prose out of a Claude message — `text` content items

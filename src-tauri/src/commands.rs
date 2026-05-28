@@ -1,5 +1,7 @@
 use crate::state::AppState;
-use agent_arboretum_core::{NodeLocation, NodeRow, Provider, SearchHit, SessionRow, Store};
+use agent_arboretum_core::{
+    NodeLocation, NodeRow, Provider, SearchHit, SessionRow, Store, TokenUsage,
+};
 use agent_arboretum_providers::{
     build_tool_trace, read_byte_range, read_compaction, read_transcript, CompactBeforeMessage,
     ToolEvent, TranscriptEvent,
@@ -241,6 +243,8 @@ pub struct NodeView {
     pub is_live: bool,
     pub started_at: Option<i64>,
     pub tools: Vec<(String, u32)>,
+    /// Token accounting for the turn, when reported by the provider.
+    pub usage: Option<TokenUsage>,
     /// Which session in the tree this node lives in.
     pub session_id: String,
 }
@@ -395,6 +399,10 @@ fn node_row_to_view(n: NodeRow, session_id: String) -> NodeView {
         is_live: n.is_live,
         started_at: n.started_at,
         tools: parse_tool_summary(n.tool_summary_json.as_deref()),
+        usage: n
+            .token_usage_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<TokenUsage>(s).ok()),
         session_id,
     }
 }

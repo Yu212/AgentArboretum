@@ -48,6 +48,7 @@ CREATE TABLE IF NOT EXISTS nodes (
   byte_start        INTEGER,
   byte_end          INTEGER,
   tool_summary_json TEXT,
+  token_usage_json  TEXT,
   searchable_text   TEXT,
   UNIQUE(session_id, seq)
 );
@@ -148,6 +149,7 @@ pub struct NodeRow {
     pub is_live: bool,
     pub started_at: Option<i64>,
     pub tool_summary_json: Option<String>,
+    pub token_usage_json: Option<String>,
     pub user_prompt: Option<String>,
 }
 
@@ -286,8 +288,9 @@ ON CONFLICT(session_id) DO UPDATE SET
                 r#"
 INSERT INTO nodes(id, session_id, seq, parent_id, kind, title, user_prompt,
                   started_at, ended_at, is_sidechain, interrupted, is_live,
-                  file_path, byte_start, byte_end, tool_summary_json, searchable_text)
-VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+                  file_path, byte_start, byte_end, tool_summary_json,
+                  token_usage_json, searchable_text)
+VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
 ON CONFLICT(id) DO UPDATE SET
   parent_id        = excluded.parent_id,
   kind             = excluded.kind,
@@ -302,6 +305,7 @@ ON CONFLICT(id) DO UPDATE SET
   byte_start       = excluded.byte_start,
   byte_end         = excluded.byte_end,
   tool_summary_json= excluded.tool_summary_json,
+  token_usage_json = excluded.token_usage_json,
   searchable_text  = excluded.searchable_text
 "#,
             )
@@ -321,6 +325,7 @@ ON CONFLICT(id) DO UPDATE SET
             .bind(n.byte_start as i64)
             .bind(n.byte_end as i64)
             .bind(&tool_json)
+            .bind(n.token_usage.as_ref().map(|u| serde_json::to_string(u).unwrap_or_default()))
             .bind(&n.searchable_text)
             .execute(&mut *tx)
             .await?;
@@ -521,7 +526,7 @@ ON CONFLICT(from_id, to_id, kind) DO UPDATE SET
     pub async fn session_nodes(&self, session_id: &str) -> Result<Vec<NodeRow>> {
         let rows = sqlx::query(
             "SELECT id, seq, parent_id, kind, title, is_sidechain, interrupted, \
-                    is_live, started_at, tool_summary_json, user_prompt \
+                    is_live, started_at, tool_summary_json, token_usage_json, user_prompt \
              FROM nodes WHERE session_id = ?1 ORDER BY seq ASC",
         )
         .bind(session_id)
@@ -540,7 +545,8 @@ ON CONFLICT(from_id, to_id, kind) DO UPDATE SET
                 is_live: r.get::<i64, _>(7) != 0,
                 started_at: r.get(8),
                 tool_summary_json: r.get(9),
-                user_prompt: r.get(10),
+                token_usage_json: r.get(10),
+                user_prompt: r.get(11),
             })
             .collect())
     }

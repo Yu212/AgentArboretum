@@ -236,6 +236,7 @@ function compressLinearChains(
       // same divergence-time order as a regular node would.
       started_at: first.started_at,
       tools: [[blob, c.ids.length]],
+      usage: null,
       session_id: c.sessionId,
     };
   });

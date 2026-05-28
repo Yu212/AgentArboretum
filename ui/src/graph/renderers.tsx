@@ -4,7 +4,7 @@ import {
   type Node as RFNode,
   type NodeProps,
 } from "@xyflow/react";
-import type { NodeView } from "../api/tauri";
+import type { NodeView, TokenUsage } from "../api/tauri";
 import { C } from "../theme";
 import { relTime } from "../utils/time";
 import {
@@ -61,9 +61,9 @@ function NodeRenderer({ data }: NodeProps<GraphRFNode>) {
         background: bg,
         border: `1px solid ${baseBorder}`,
         borderRadius: 8,
-        padding: "8px 10px",
+        padding: "6px 9px",
         color: C.text,
-        fontSize: 12,
+        fontSize: 13,
         // Use the same dimensions elk reserved. box-sizing: border-box keeps
         // the border *inside* the laid-out box so the edge arrows land
         // exactly on the visible outline.
@@ -78,8 +78,8 @@ function NodeRenderer({ data }: NodeProps<GraphRFNode>) {
       }}
     >
       <Handle type="target" position={Position.Top} style={INVISIBLE_HANDLE} />
-      <div style={{ display: "flex", gap: 6, alignItems: "center", marginBottom: 4 }}>
-        <span style={{ color: C.textDim, fontSize: 10 }}>#{n.seq}</span>
+      <div style={{ display: "flex", gap: 6, alignItems: "center", marginBottom: 3 }}>
+        <span style={{ color: C.textDim, fontSize: 11 }}>#{n.seq}</span>
         {isSide && <Pill color={C.side.fg}>side</Pill>}
         {isInterrupted && (
           <Pill color="#e08080" filled>
@@ -104,9 +104,78 @@ function NodeRenderer({ data }: NodeProps<GraphRFNode>) {
       >
         {n.label}
       </div>
+      {n.usage && <UsageFooter usage={n.usage} />}
       <Handle type="source" position={Position.Bottom} style={INVISIBLE_HANDLE} />
     </div>
   );
+}
+
+/// Per-turn token line + context-fill bar shown at the bottom of a node card.
+function UsageFooter({ usage }: { usage: TokenUsage }) {
+  const { input, cached, output, context_used, context_window } = usage;
+  const promptTotal = input + cached;
+  const cachePct = promptTotal > 0 ? Math.round((cached / promptTotal) * 100) : null;
+  const ctxPct =
+    context_window > 0
+      ? Math.min(100, Math.round((context_used / context_window) * 100))
+      : null;
+  return (
+    <div style={{ marginTop: 4, flexShrink: 0, display: "flex", flexDirection: "column", gap: 3 }}>
+      <div
+        style={{
+          fontSize: 11,
+          color: C.textDim,
+          display: "flex",
+          gap: 6,
+          alignItems: "center",
+        }}
+      >
+        <span>{fmtTok(input)}↑</span>
+        <span>{fmtTok(output)}↓</span>
+        {cachePct != null && (
+          <>
+            <span style={{ width: 1, height: 10, background: C.border }} />
+            <span title="prompt tokens served from cache">{cachePct}% cached</span>
+          </>
+        )}
+      </div>
+      {ctxPct != null && (
+        <div
+          style={{ display: "flex", alignItems: "center", gap: 6 }}
+          title={`context: ${fmtTok(context_used)} / ${fmtTok(context_window)} (${ctxPct}%)`}
+        >
+          <div
+            style={{
+              flex: 1,
+              height: 4,
+              borderRadius: 2,
+              background: C.bgInput,
+              overflow: "hidden",
+            }}
+          >
+            <div style={{ width: `${ctxPct}%`, height: "100%", background: ctxBarColor(ctxPct) }} />
+          </div>
+          <span style={{ fontSize: 10, color: C.textFaint, fontVariantNumeric: "tabular-nums" }}>
+            {ctxPct}%
+          </span>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/// Context-fill bar color: green under 60%, amber to 85%, red past that.
+function ctxBarColor(pct: number): string {
+  if (pct >= 85) return "#e06a6a";
+  if (pct >= 60) return "#e0b050";
+  return C.ok;
+}
+
+/// Compact token count: 1234 → "1.2k", 670000 → "670k".
+function fmtTok(n: number): string {
+  if (n < 1000) return String(n);
+  if (n < 10_000) return `${(n / 1000).toFixed(1)}k`;
+  return `${Math.round(n / 1000)}k`;
 }
 
 function MarkerNodeRenderer({ data }: NodeProps<GraphRFNode>) {
@@ -247,7 +316,7 @@ function Meta({
         alignItems: "center",
         gap: 6,
         color: C.textDim,
-        fontSize: 10,
+        fontSize: 11,
       }}
     >
       {hasTools && <span>{tools} tools</span>}

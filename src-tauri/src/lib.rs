@@ -165,16 +165,17 @@ fn default_roots() -> Vec<PathBuf> {
 }
 
 fn resolve_db_path() -> PathBuf {
-    if let Ok(env) = std::env::var("AGCV_DB") {
+    if let Ok(env) = std::env::var("AGENT_ARBORETUM_DB") {
         return PathBuf::from(env);
     }
-    let mut p = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    if p.file_name().and_then(|n| n.to_str()) == Some("src-tauri") {
-        if let Some(parent) = p.parent() {
-            p = parent.to_path_buf();
-        }
-    }
-    p.push(".agent-arboretum");
-    p.push("cache.db");
-    p
+    // The cache holds parsed conversation text, prompts, cwds and search
+    // index — i.e. the user's actual content. It must live in a per-user
+    // data directory, never inside whatever project tree the app happens to
+    // be launched from (where it could be committed by accident). Follow XDG:
+    // $XDG_DATA_HOME/agent-arboretum, else ~/.local/share/agent-arboretum.
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("agent-arboretum").join("cache.db")
 }

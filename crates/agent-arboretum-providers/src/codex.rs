@@ -2,7 +2,9 @@ use crate::common::{
     append_capped, stream_jsonl_lines, truncate, ts_ms, SEARCHABLE_CAP, TITLE_LEN,
     USER_PROMPT_CAP,
 };
-use agent_arboretum_core::{Edge, EdgeKind, Node, NodeId, NodeKind, Provider, SessionMeta, ToolSummary};
+use agent_arboretum_core::{
+    Edge, EdgeKind, Node, NodeId, NodeKind, Provider, SessionMeta, TokenUsage, ToolSummary,
+};
 use anyhow::Result;
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -88,6 +90,30 @@ struct RolledBackPayload {
 }
 
 #[derive(Debug, Deserialize)]
+struct TokenCountPayload {
+    #[serde(default)]
+    info: Option<TokenCountInfo>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TokenCountInfo {
+    #[serde(default)]
+    last_token_usage: Option<TokenUsageRaw>,
+    #[serde(default)]
+    model_context_window: Option<u32>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct TokenUsageRaw {
+    #[serde(default)]
+    input_tokens: u32,
+    #[serde(default)]
+    cached_input_tokens: u32,
+    #[serde(default)]
+    output_tokens: u32,
+}
+
+#[derive(Debug, Deserialize)]
 struct MessageWithText {
     #[serde(default)]
     message: Option<String>,
@@ -134,6 +160,8 @@ struct TurnBuilder {
     searchable_text: String,
     tool_summary: ToolSummary,
     interrupted: bool,
+    /// Latest token_count seen during this turn (the closest to turn end wins).
+    token_usage: Option<TokenUsage>,
 }
 
 impl TurnState {
@@ -298,7 +326,16 @@ impl TurnState {
                     b.byte_end = line_end;
                 }
             }
-            "task_complete" | "agent_reasoning" | "token_count" | "exec_command_end"
+            "token_count" => {
+                self.on_token_count(payload);
+                if let Some(b) = self.cur.as_mut() {
+                    if ts != 0 {
+                        b.ended_at = ts;
+                    }
+                    b.byte_end = line_end;
+                }
+            }
+            "task_complete" | "agent_reasoning" | "exec_command_end"
             | "patch_apply_end" | "web_search_end" | "mcp_tool_call_end"
             | "view_image_tool_call" | "error" => {
                 if let Some(b) = self.cur.as_mut() {
@@ -342,6 +379,7 @@ impl TurnState {
                     byte_start: line_start,
                     byte_end: line_end,
                     tool_summary: ToolSummary::default(),
+                    token_usage: None,
                     searchable_text: String::new(),
                 };
                 self.emit_node(node);
@@ -360,6 +398,33 @@ impl TurnState {
                 }
             }
         }
+    }
+
+    /// Codex emits `token_count` events repeatedly through a turn. `info` may
+    /// be null (early events); when present we take `last_token_usage` for the
+    /// per-turn split and `total_token_usage.total_tokens` for the cumulative
+    /// context fill. The last non-null event in the turn wins.
+    fn on_token_count(&mut self, payload: &RawValue) {
+        let Ok(p) = serde_json::from_str::<TokenCountPayload>(payload.get()) else {
+            return;
+        };
+        let Some(info) = p.info else { return };
+        let Some(b) = self.cur.as_mut() else { return };
+        // `last_token_usage` is the most recent API call's usage; its
+        // `input_tokens` is the full prompt that call sent (cached + fresh).
+        // `total_token_usage` is cumulative over the whole session (a billing
+        // sum) and would blow past the window after a few turns, so it's wrong
+        // for a context-fill gauge. `output_tokens` already includes reasoning
+        // tokens (total = input + output), so context at *turn end* —
+        // matching Codex's own "X used" figure — is `input + output`.
+        let last = info.last_token_usage.unwrap_or_default();
+        b.token_usage = Some(TokenUsage {
+            input: last.input_tokens.saturating_sub(last.cached_input_tokens),
+            cached: last.cached_input_tokens,
+            output: last.output_tokens,
+            context_used: last.input_tokens + last.output_tokens,
+            context_window: info.model_context_window.unwrap_or(0),
+        });
     }
 
     fn on_compacted(&mut self, payload: &RawValue, ts: i64, line_start: u64, line_end: u64) {
@@ -393,6 +458,7 @@ impl TurnState {
             byte_start: line_start,
             byte_end: line_end,
             tool_summary: ToolSummary::default(),
+            token_usage: None,
             searchable_text: truncate(&summary, SEARCHABLE_CAP),
         };
         self.emit_node(node);
@@ -419,6 +485,7 @@ impl TurnState {
             searchable_text: String::new(),
             tool_summary: ToolSummary::default(),
             interrupted: false,
+            token_usage: None,
         });
     }
 
@@ -462,6 +529,7 @@ impl TurnState {
             byte_start: b.byte_start,
             byte_end: b.byte_end,
             tool_summary: b.tool_summary,
+            token_usage: b.token_usage,
             searchable_text: b.searchable_text,
         };
         self.emit_node(node);

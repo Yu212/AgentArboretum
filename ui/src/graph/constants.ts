@@ -2,7 +2,7 @@
 /// node renderers — keep them in one place so renderers can't drift from
 /// what the layout reserved.
 export const NODE_W = 400;
-export const NODE_H = 130;
+export const NODE_H = 156;
 /// Compact / rollback markers render as small circles instead of full nodes.
 export const MARKER_SIZE = 32;
 /// Compressed-chain placeholders are small horizontal pills.

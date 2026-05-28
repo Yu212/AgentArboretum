@@ -104,6 +104,25 @@ impl ToolSummary {
     }
 }
 
+/// Per-turn token accounting, normalised across providers so the UI can show
+/// one consistent picture. `input`/`cached` split the prompt into fresh vs
+/// cache-reused tokens (cache hit ratio = `cached / (input + cached)`);
+/// `context_used`/`context_window` drive the per-node context-fill bar.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TokenUsage {
+    /// Fresh (non-cached) prompt tokens.
+    pub input: u32,
+    /// Prompt tokens served from the cache (the "hit").
+    pub cached: u32,
+    /// Output tokens (includes reasoning tokens where the provider reports them).
+    pub output: u32,
+    /// Cumulative context size at this turn's end.
+    pub context_used: u32,
+    /// Model's max context window; 0 when unknown (e.g. Claude, derived from
+    /// the model id heuristically and left 0 if we can't tell).
+    pub context_window: u32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Node {
     pub id: NodeId,
@@ -132,6 +151,8 @@ pub struct Node {
     pub byte_start: u64,
     pub byte_end: u64,
     pub tool_summary: ToolSummary,
+    /// Token accounting for the turn, when the provider reported it.
+    pub token_usage: Option<TokenUsage>,
     /// Concatenated text used for fuzzy search: user prompt + assistant text.
     /// Tool args / output are intentionally excluded so matches surface
     /// conversation, not shell noise. Truncated per turn so the in-memory

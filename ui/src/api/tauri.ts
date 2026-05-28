@@ -57,6 +57,14 @@ export type BackendNodeKind = "turn" | "compact_boundary" | "rollback_marker" | 
 /// for collapsed linear chains.
 export type NodeKind = BackendNodeKind | "compressed";
 
+export interface TokenUsage {
+  input: number;
+  cached: number;
+  output: number;
+  context_used: number;
+  context_window: number;
+}
+
 export interface NodeView {
   id: string;
   label: string;
@@ -68,6 +76,7 @@ export interface NodeView {
   is_live: boolean;
   started_at: number | null;
   tools: [string, number][];
+  usage: TokenUsage | null;
   session_id: string;
 }
 
