@@ -43,12 +43,17 @@ pub async fn resolve_pending_edges(store: &Store, pending: &[PendingEdge]) -> Re
         let Some((parent_node_id, parent_sid)) = store.lookup_uuid(&pe.from_uuid).await? else {
             continue;
         };
+        // The edge kind is decided at parse time (the parser already promotes
+        // a fork file's first turn to `Fork`); we just resolve the endpoint.
         edges.push(Edge {
             from: NodeId(parent_node_id),
             to: pe.to_node.clone(),
             kind: pe.kind,
             metadata: serde_json::Value::Null,
         });
+        // Side effect: if the resolved parent lives in a different session and
+        // this is the child's first turn, stamp `forked_from_session` so the
+        // tree groups them — covers branches whose `forkedFrom` was absent.
         if let Some((child_sid, child_seq)) = split_node_id(&pe.to_node.0) {
             if child_seq == 0 && child_sid != parent_sid {
                 sqlx::query(

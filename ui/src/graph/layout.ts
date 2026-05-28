@@ -17,6 +17,9 @@ const ELK_OPTS = {
   "elk.direction": "DOWN",
   "elk.layered.spacing.nodeNodeBetweenLayers": "60",
   "elk.spacing.nodeNode": "30",
+  // Respect the order we feed nodes in when breaking ties within a layer, so
+  // siblings (branches off one parent) line up left→right by divergence time.
+  "elk.layered.considerModelOrder.strategy": "NODES_AND_EDGES",
 };
 
 export async function layout(
@@ -56,11 +59,20 @@ export async function layout(
     }
   }
 
+  // Feed nodes to elk in divergence-time order (then seq as a stable
+  // tiebreak). Combined with `considerModelOrder`, siblings end up ordered
+  // left→right by when each branch started. Nodes without a timestamp sort
+  // last but keep their seq order.
+  const timeKey = (n: NodeView) => n.started_at ?? Number.MAX_SAFE_INTEGER;
+  const orderedNodes = [...view.nodes].sort(
+    (a, b) => timeKey(a) - timeKey(b) || a.seq - b.seq,
+  );
+
   const graph = {
     id: "root",
     layoutOptions: ELK_OPTS,
     children: [
-      ...view.nodes.map((n) => {
+      ...orderedNodes.map((n) => {
         const [w, h] = nodeDims(n.kind);
         return { id: n.id, width: w, height: h };
       }),
@@ -164,6 +176,9 @@ function compressLinearChains(
     const n = byId.get(id);
     if (!n) return false;
     if (n.kind !== "turn") return false;
+    // Live tips and interrupted turns carry status info worth surfacing on
+    // their own card — never bury them inside a chain placeholder.
+    if (n.is_live || n.interrupted) return false;
     return (inMap.get(id)?.length ?? 0) <= 1;
   };
 
@@ -217,7 +232,9 @@ function compressLinearChains(
       is_sidechain: false,
       interrupted: false,
       is_live: false,
-      started_at: null,
+      // Carry the chain head's start time so the placeholder sorts into the
+      // same divergence-time order as a regular node would.
+      started_at: first.started_at,
       tools: [[blob, c.ids.length]],
       session_id: c.sessionId,
     };

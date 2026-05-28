@@ -153,6 +153,10 @@ struct ClaudeState {
     /// later assistant/tool_result lines to the right turn within the same
     /// file.
     uuid_to_turn: HashMap<String, NodeId>,
+    /// Set once we see any `forkedFrom`-tagged (copied) line. The first real
+    /// turn after the copies is the fork's branch-off point, so its parent
+    /// edge must be a `Fork` rather than a plain `Sequential` continuation.
+    is_fork_file: bool,
 }
 
 struct TurnBuilder {
@@ -191,6 +195,7 @@ impl ClaudeState {
             cur: None,
             last_main_parent: None,
             uuid_to_turn: HashMap::new(),
+            is_fork_file: false,
         }
     }
 
@@ -224,10 +229,18 @@ impl ClaudeState {
 
         let ty = ev.ty.unwrap_or("");
         let maybe_uuid = ev.uuid.map(str::to_string);
+        // A line tagged with `forkedFrom` is a *copy* of a message in the
+        // parent session — its uuid identifies the parent's node, not this
+        // one. Re-registering it under this session would silently steal the
+        // uuid from the parent's `uuid_index` row and break cross-file
+        // parent/fork edges. Skip uuid recording for those lines on every
+        // path (both the trailing `record_uuid` here and the per-turn
+        // bookkeeping inside `on_user`).
+        let is_fork_copy = ev.forked_from.is_some();
 
         match ty {
-            "user" => self.on_user(ev, ts, line_start, line_end),
-            "assistant" => self.on_assistant(ev, ts, line_end),
+            "user" => self.on_user(ev, ts, line_start, line_end, is_fork_copy),
+            "assistant" => self.on_assistant(ev, ts, line_end, is_fork_copy),
             "system" | "attachment" => self.attach_to_current(ts, line_end),
             "file-history-snapshot" | "queue-operation" | "permission-mode" | "progress"
             | "agent-name" => {
@@ -256,11 +269,17 @@ impl ClaudeState {
         }
 
         if let Some(uuid) = maybe_uuid {
-            self.record_uuid(uuid);
+            self.record_uuid(uuid, is_fork_copy);
         }
     }
 
-    fn record_uuid(&mut self, uuid: String) {
+    /// Two-store split: `uuid_to_turn` is the intra-file lookup that lets a
+    /// later line in *this* file find its parent turn — we always populate it,
+    /// even for fork-copies, otherwise new lines added after a fork point
+    /// can't resolve their parent_uuid and end up disconnected. `uuid_index`
+    /// is the cross-file table SQLite stores; for fork-copies it would
+    /// clobber the parent session's mapping, so we skip it there.
+    fn record_uuid(&mut self, uuid: String, is_fork_copy: bool) {
         let target = self
             .cur
             .as_ref()
@@ -268,7 +287,9 @@ impl ClaudeState {
             .or_else(|| self.last_main_parent.clone());
         if let Some(node_id) = target {
             self.uuid_to_turn.insert(uuid.clone(), node_id.clone());
-            self.uuid_index.push((uuid, node_id));
+            if !is_fork_copy {
+                self.uuid_index.push((uuid, node_id));
+            }
         }
     }
 
@@ -354,7 +375,14 @@ impl ClaudeState {
         (kind, text, summary)
     }
 
-    fn on_user(&mut self, ev: ClaudeRawEvent<'_>, ts: i64, line_start: u64, line_end: u64) {
+    fn on_user(
+        &mut self,
+        ev: ClaudeRawEvent<'_>,
+        ts: i64,
+        line_start: u64,
+        line_end: u64,
+        is_fork_copy: bool,
+    ) {
         let uuid = ev.uuid.map(str::to_string);
         let parent_uuid = ev.parent_uuid.map(str::to_string);
         let is_sidechain = ev.is_sidechain;
@@ -385,7 +413,23 @@ impl ClaudeState {
                 }
             }
             if let Some(u) = uuid {
-                self.record_uuid(u);
+                self.record_uuid(u, is_fork_copy);
+            }
+            return;
+        }
+
+        // Fork-copy user prompts are duplicates of the parent's nodes. Don't
+        // create a separate node for them — the parent already owns that
+        // turn. We only need the side-effect of recording the cross-session
+        // link, which we extract from `forkedFrom`. Later real (non-copy)
+        // turns in this file will resolve their `parent_uuid` through the
+        // cross-file `uuid_index` and land on the parent's node directly.
+        if is_fork_copy {
+            self.is_fork_file = true;
+            if let Some((src_session, _)) = forked_from {
+                if let Some(s) = self.session.as_mut() {
+                    s.forked_from_session.get_or_insert(src_session);
+                }
             }
             return;
         }
@@ -460,11 +504,19 @@ impl ClaudeState {
                 }
             }
         } else if let Some(p) = parent_uuid.as_deref() {
+            // The first real turn in a fork file branches off the parent
+            // session — that's a Fork. Every other parent_uuid link is a
+            // plain Sequential continuation.
+            let kind = if self.is_fork_file && is_first_turn {
+                EdgeKind::Fork
+            } else {
+                EdgeKind::Sequential
+            };
             if let Some(parent_node) = self.uuid_to_turn.get(p).cloned() {
                 self.edges.push(Edge {
                     from: parent_node.clone(),
                     to: node_id.clone(),
-                    kind: EdgeKind::Sequential,
+                    kind,
                     metadata: serde_json::Value::Null,
                 });
                 resolved_parent = Some(parent_node);
@@ -472,7 +524,7 @@ impl ClaudeState {
                 self.pending_edges.push(PendingEdge {
                     to_node: node_id.clone(),
                     from_uuid: p.to_string(),
-                    kind: EdgeKind::Sequential,
+                    kind,
                 });
             }
         }
@@ -482,11 +534,13 @@ impl ClaudeState {
 
         if let Some(u) = uuid {
             self.uuid_to_turn.insert(u.clone(), node_id.clone());
-            self.uuid_index.push((u, node_id.clone()));
+            if !is_fork_copy {
+                self.uuid_index.push((u, node_id.clone()));
+            }
         }
     }
 
-    fn on_assistant(&mut self, ev: ClaudeRawEvent<'_>, ts: i64, line_end: u64) {
+    fn on_assistant(&mut self, ev: ClaudeRawEvent<'_>, ts: i64, line_end: u64, is_fork_copy: bool) {
         let (_kind, _text, summary) = Self::message_content_kind(ev.message);
         if let Some(b) = self.cur.as_mut() {
             let extra = collect_search_text(ev.message);
@@ -504,7 +558,7 @@ impl ClaudeState {
             b.byte_end = line_end;
         }
         if let Some(u) = ev.uuid.map(str::to_string) {
-            self.record_uuid(u);
+            self.record_uuid(u, is_fork_copy);
         }
     }
 

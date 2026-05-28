@@ -641,7 +641,7 @@ pub fn check_wezterm() -> WezTermStatus {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SpawnKind {
     Resume,
@@ -653,47 +653,85 @@ pub struct SpawnResult {
     pub ok: bool,
     pub command_run: String,
     pub stderr_tail: String,
+    /// When the spawn was a "fork from arbitrary node", this is the synthesised
+    /// session id the agent is now resuming. UI can surface it so the user
+    /// knows which session got created.
+    pub forked_session_id: Option<String>,
 }
 
 #[tauri::command]
-pub fn spawn_session(
+pub async fn spawn_session(
+    state: State<'_, AppState>,
     provider: String,
     kind: SpawnKind,
     session_id: String,
     cwd: Option<String>,
+    node_id: Option<String>,
 ) -> Result<SpawnResult, String> {
     let cwd = cwd.ok_or_else(|| "missing cwd".to_string())?;
     if !Path::new(&cwd).is_dir() {
         return Err(format!("cwd no longer exists on disk: {cwd}"));
     }
-    let mut cmd = Command::new("wezterm");
-    cmd.args(["cli", "spawn", "--cwd", &cwd, "--"]);
-    match (provider.as_str(), &kind) {
+
+    // "Fork from this specific node" is implemented by synthesising a fresh
+    // JSONL file that contains only the parent's history up to the target
+    // — much more reliable than driving in-TUI rewind via keystrokes (which
+    // races with the agent's startup screens and trust dialogs). The CLI is
+    // then just told to resume the new session id.
+    let (effective_kind, effective_session, forked) = match (kind, &node_id) {
+        (SpawnKind::Fork, Some(nid)) => {
+            let result = crate::fork::fork_at_node(&state.store, nid)
+                .await
+                .map_err(to_err)?;
+            (SpawnKind::Resume, result.new_session_id.clone(), Some(result.new_session_id))
+        }
+        _ => (kind, session_id, None),
+    };
+
+    let agent_cmd = match (provider.as_str(), effective_kind) {
         ("codex", SpawnKind::Resume) => {
-            cmd.args(["codex", "resume", &session_id]);
+            format!("codex resume {}", sh_quote(&effective_session))
         }
         ("codex", SpawnKind::Fork) => {
-            cmd.args(["codex", "fork", &session_id]);
+            format!("codex fork {}", sh_quote(&effective_session))
         }
         ("claude", SpawnKind::Resume) => {
-            cmd.args(["claude", "--resume", &session_id]);
+            format!("claude --resume {}", sh_quote(&effective_session))
         }
         ("claude", SpawnKind::Fork) => {
-            cmd.args(["claude", "--resume", &session_id, "--fork-session"]);
+            format!(
+                "claude --resume {} --fork-session",
+                sh_quote(&effective_session)
+            )
         }
         _ => return Err(format!("unsupported provider/kind: {provider} / {kind:?}")),
-    }
+    };
+    // Wrap in sh so Ctrl+C / exit lands back at a shell instead of closing
+    // the pane — `exec $SHELL` replaces the wrapper with the user's
+    // interactive shell when the agent process terminates.
+    let wrapped = format!("{agent_cmd} ; exec \"${{SHELL:-/bin/sh}}\"");
+
+    let mut cmd = Command::new("wezterm");
+    cmd.args(["cli", "spawn", "--cwd", &cwd, "--", "sh", "-c", &wrapped]);
     let command_run = format!("{cmd:?}");
     let output = cmd.output().map_err(to_err)?;
+    let stderr_tail: String = String::from_utf8_lossy(&output.stderr)
+        .trim()
+        .chars()
+        .take(400)
+        .collect();
     Ok(SpawnResult {
         ok: output.status.success(),
         command_run,
-        stderr_tail: String::from_utf8_lossy(&output.stderr)
-            .trim()
-            .chars()
-            .take(400)
-            .collect(),
+        stderr_tail,
+        forked_session_id: forked,
     })
+}
+
+/// POSIX shell single-quote escape. We only ever pass session ids and cwds
+/// through here, but defending against quote injection is cheap.
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 #[derive(Debug, Serialize)]

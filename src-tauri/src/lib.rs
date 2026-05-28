@@ -1,4 +1,5 @@
 pub mod commands;
+pub mod fork;
 pub mod state;
 
 use crate::state::AppState;

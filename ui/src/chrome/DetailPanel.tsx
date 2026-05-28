@@ -71,7 +71,7 @@ export function DetailPanel() {
           cwd={nodeSession.cwd}
           jsonlPath={nodeSession.file_path}
           nodeId={selectedNodeId!}
-          allowSpawn={selectedNode.is_live}
+          allowResume={selectedNode.is_live}
         />
         <div style={{ flex: 1, minHeight: 0 }}>
           <DetailTabs key={selectedNodeId} nodeId={selectedNodeId!} />

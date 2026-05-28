@@ -11,13 +11,13 @@ interface Props {
   cwd: string | null;
   jsonlPath: string;
   /// When set, handoff/Copy operations use this node id; otherwise they apply
-  /// to the whole session.
+  /// to the whole session. Also forwarded to spawn so Fork can auto-rewind
+  /// the new tab back to this node.
   nodeId?: string;
-  /// Whether Resume / Fork should be offered. Only true at the session-info
-  /// view or when the focused turn is the session's live tip — the CLI's
-  /// resume always lands on the tip, so offering the button anywhere else
-  /// would be misleading.
-  allowSpawn: boolean;
+  /// True when the focused turn is the session's live tip — Resume needs
+  /// this since the CLI's resume always lands on the tip. Fork doesn't:
+  /// we drive an auto-rewind for non-tip nodes.
+  allowResume: boolean;
 }
 
 export function ActionsBar(props: Props) {
@@ -48,8 +48,18 @@ export function ActionsBar(props: Props) {
         kind,
         sessionId: props.sessionId,
         cwd: props.cwd,
+        // Only Fork uses the node anchor: the backend synthesises a fork
+        // file truncated at that node. Resume always lands on the live tip,
+        // so passing a non-tip nodeId would be a lie.
+        nodeId: kind === "fork" ? props.nodeId : undefined,
       });
-      setStatus(r.ok ? `${kind} → new wezterm tab` : `failed: ${r.stderr_tail}`);
+      if (!r.ok) {
+        setStatus(`failed: ${r.stderr_tail}`);
+      } else if (r.forked_session_id) {
+        setStatus(`fork → new session ${r.forked_session_id.slice(0, 8)}…`);
+      } else {
+        setStatus(`${kind} → new wezterm tab`);
+      }
     } catch (e) {
       setStatus(`error: ${e}`);
     } finally {
@@ -79,24 +89,22 @@ export function ActionsBar(props: Props) {
       }}
     >
       <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-        {props.allowSpawn && (
-          <>
-            <Button
-              onClick={() => spawn("resume")}
-              disabled={!canSpawn || !!busy}
-              title={tooltip}
-            >
-              {busy === "resume" ? "…" : "Resume"}
-            </Button>
-            <Button
-              onClick={() => spawn("fork")}
-              disabled={!canSpawn || !!busy}
-              title={tooltip}
-            >
-              {busy === "fork" ? "…" : "Fork"}
-            </Button>
-          </>
+        {props.allowResume && (
+          <Button
+            onClick={() => spawn("resume")}
+            disabled={!canSpawn || !!busy}
+            title={tooltip}
+          >
+            {busy === "resume" ? "…" : "Resume"}
+          </Button>
         )}
+        <Button
+          onClick={() => spawn("fork")}
+          disabled={!canSpawn || !!busy}
+          title={tooltip}
+        >
+          {busy === "fork" ? "…" : "Fork from here"}
+        </Button>
         <Button onClick={copyPath}>Copy JSONL path</Button>
         <Button onClick={() => setShowHandoff((v) => !v)}>
           Handoff {showHandoff ? "▾" : "▸"}

@@ -191,6 +191,9 @@ export interface SpawnResult {
   ok: boolean;
   command_run: string;
   stderr_tail: string;
+  /// Set when this spawn was an arbitrary-node Fork — the synthesised
+  /// session id the new tab is resuming.
+  forked_session_id: string | null;
 }
 
 export interface HandoffInstructions {
@@ -243,6 +246,7 @@ export const api = {
     kind: "resume" | "fork";
     sessionId: string;
     cwd: string | null;
+    nodeId?: string;
   }) => invoke<SpawnResult>("spawn_session", args),
   getHandoff: (args: {
     targetKind: "session" | "node";
