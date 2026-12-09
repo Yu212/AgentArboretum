@@ -1,6 +1,5 @@
 use crate::common::{
-    append_capped, stream_jsonl_lines, truncate, ts_ms, SEARCHABLE_CAP, TITLE_LEN,
-    USER_PROMPT_CAP,
+    append_capped, stream_jsonl_lines, truncate, ts_ms, SEARCHABLE_CAP, TITLE_LEN, USER_PROMPT_CAP,
 };
 use agent_arboretum_core::{
     Edge, EdgeKind, Node, NodeId, NodeKind, Provider, SessionMeta, TokenUsage, ToolSummary,
@@ -238,6 +237,18 @@ impl ClaudeState {
             last_prompt: None,
             first_ts: if ts != 0 { Some(ts) } else { None },
             last_ts: if ts != 0 { Some(ts) } else { None },
+            thread_source: Some("user".into()),
+            parent_thread_id: None,
+            agent_path: None,
+            agent_nickname: None,
+            agent_depth: None,
+            agent_task: None,
+            model: None,
+            effort: None,
+            task_status: None,
+            task_duration_ms: None,
+            time_to_first_token_ms: None,
+            last_agent_message: None,
         });
         if s.cwd.is_none() {
             s.cwd = ev.cwd.map(str::to_string);
@@ -267,7 +278,10 @@ impl ClaudeState {
             "user" => self.on_user(ev, ts, line_start, line_end, is_fork_copy),
             "assistant" => self.on_assistant(ev, ts, line_end, is_fork_copy),
             "system" | "attachment" => self.attach_to_current(ts, line_end),
-            "file-history-snapshot" | "queue-operation" | "permission-mode" | "progress"
+            "file-history-snapshot"
+            | "queue-operation"
+            | "permission-mode"
+            | "progress"
             | "agent-name" => {
                 // no-op for graph; we don't even index uuid for these.
                 return;
@@ -327,9 +341,7 @@ impl ClaudeState {
         }
     }
 
-    fn message_content_kind(
-        msg: Option<&RawValue>,
-    ) -> (ContentKind, Option<String>, ToolSummary) {
+    fn message_content_kind(msg: Option<&RawValue>) -> (ContentKind, Option<String>, ToolSummary) {
         let mut summary = ToolSummary::default();
         let Some(raw) = msg else {
             return (ContentKind::Empty, None, summary);
@@ -666,9 +678,12 @@ impl ClaudeState {
         // not a CompactBoundary) is the tip the CLI's `claude --resume` will
         // land on. Mark it so dead leaves from rewind become visually
         // distinguishable.
-        if let Some(n) = self.nodes.iter_mut().rev().find(|n| {
-            matches!(n.kind, NodeKind::Turn) && !n.is_sidechain
-        }) {
+        if let Some(n) = self
+            .nodes
+            .iter_mut()
+            .rev()
+            .find(|n| matches!(n.kind, NodeKind::Turn) && !n.is_sidechain)
+        {
             n.is_live = true;
         }
         // Promote the last meaningful user_prompt into the session if missing.

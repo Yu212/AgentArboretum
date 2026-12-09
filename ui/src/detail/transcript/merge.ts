@@ -10,6 +10,7 @@ export type Family =
   | "reasoning"
   | "thinking"
   | "tool"
+  | "agent_activity"
   | "image"
   | "compact_summary"
   | "system"
@@ -137,6 +138,13 @@ export function keyMeta(key: MergedKey): {
       };
     case "system":
       return { label: "SYSTEM", color: C.textDimmer, bg: "#16191f", border: C.border };
+    case "agent_activity":
+      return {
+        label: "AGENT",
+        color: C.agent.fg,
+        bg: C.agent.bg,
+        border: C.agent.border,
+      };
     default:
       return { label: key.toUpperCase(), color: C.textDim, bg: "#16191f", border: C.border };
   }

@@ -19,8 +19,9 @@ pub struct WatcherHandle {
 }
 
 /// Spawns a recursive watcher over the given roots and forwards every
-/// JSONL-relevant change to an unbounded tokio channel after a 250 ms debounce.
-/// Non-`.jsonl` paths are filtered out at the source.
+/// supported history change to an unbounded tokio channel after a 250 ms
+/// debounce.  agy uses SQLite WAL files, so sidecar changes are normalised
+/// back to the owning conversation database.
 pub fn spawn_watcher(
     roots: Vec<PathBuf>,
 ) -> Result<(WatcherHandle, UnboundedReceiver<WatcherEvent>)> {
@@ -33,15 +34,14 @@ pub fn spawn_watcher(
                 for de in events {
                     let removed = matches!(de.event.kind, EventKind::Remove(_));
                     for path in &de.event.paths {
-                        if !is_jsonl(path) {
-                            continue;
+                        for history_path in affected_history_files(path) {
+                            let event = if removed && history_path == *path {
+                                WatcherEvent::Removed(history_path)
+                            } else {
+                                WatcherEvent::Changed(history_path)
+                            };
+                            let _ = tx.send(event);
                         }
-                        let event = if removed {
-                            WatcherEvent::Removed(path.clone())
-                        } else {
-                            WatcherEvent::Changed(path.clone())
-                        };
-                        let _ = tx.send(event);
                     }
                 }
             }
@@ -66,6 +66,39 @@ pub fn spawn_watcher(
     ))
 }
 
-fn is_jsonl(path: &Path) -> bool {
-    path.extension().and_then(|s| s.to_str()) == Some("jsonl")
+fn affected_history_files(path: &Path) -> Vec<PathBuf> {
+    if path.extension().and_then(|s| s.to_str()) == Some("jsonl") {
+        return vec![path.to_path_buf()];
+    }
+    let raw = path.to_string_lossy();
+    let db_path = raw
+        .strip_suffix("-wal")
+        .or_else(|| raw.strip_suffix("-shm"))
+        .unwrap_or(&raw);
+    let db_path = PathBuf::from(db_path);
+    if db_path.file_name().and_then(|name| name.to_str()) == Some("conversation_summaries.db") {
+        let Some(root) = db_path.parent() else {
+            return Vec::new();
+        };
+        let Ok(entries) = std::fs::read_dir(root.join("conversations")) else {
+            return Vec::new();
+        };
+        let mut conversations: Vec<PathBuf> = entries
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|candidate| candidate.extension().and_then(|ext| ext.to_str()) == Some("db"))
+            .collect();
+        conversations.sort();
+        return conversations;
+    }
+    if db_path.extension().and_then(|ext| ext.to_str()) == Some("db")
+        && db_path
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            == Some("conversations")
+    {
+        return vec![db_path];
+    }
+    Vec::new()
 }

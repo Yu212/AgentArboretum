@@ -121,7 +121,12 @@ fn synth_codex(bytes: &[u8], loc: &NodeLocation, new_id: &str) -> Result<ForkRes
     // ~/.codex/sessions/YYYY/MM/DD/rollout-<ts>-<id>.jsonl is the layout
     // codex uses; matching it keeps `codex resume` happy when it scans.
     let stamp = now.format("%Y-%m-%dT%H-%M-%S").to_string();
-    write_fork(&loc.file_path, format!("rollout-{stamp}-{new_id}.jsonl"), out, new_id)
+    write_fork(
+        &loc.file_path,
+        format!("rollout-{stamp}-{new_id}.jsonl"),
+        out,
+        new_id,
+    )
 }
 
 fn parent_codex_session_id(bytes: &[u8]) -> Option<String> {

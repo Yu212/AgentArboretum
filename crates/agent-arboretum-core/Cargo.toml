@@ -11,3 +11,6 @@ anyhow.workspace     = true
 sqlx.workspace       = true
 nucleo-matcher.workspace = true
 tracing.workspace    = true
+
+[dev-dependencies]
+tokio.workspace = true

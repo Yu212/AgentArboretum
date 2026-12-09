@@ -11,9 +11,11 @@ import { collectRenderBits, headerSuffix } from "./render-bits";
 export function EventBlock({
   merged,
   renderMarkdown,
+  renderTex,
 }: {
   merged: MergedEvent;
   renderMarkdown: boolean;
+  renderTex: boolean;
 }) {
   const meta = keyMeta(merged.key);
   const bits = useMemo(() => collectRenderBits(merged), [merged]);
@@ -106,7 +108,7 @@ export function EventBlock({
         <div style={{ padding: "2px 8px 6px 18px" }}>
           {bits.markdownText &&
             (renderMarkdown ? (
-              <MarkdownBlock text={bits.markdownText} />
+              <MarkdownBlock text={bits.markdownText} renderTex={renderTex} />
             ) : (
               <PreBlock text={bits.markdownText} />
             ))}

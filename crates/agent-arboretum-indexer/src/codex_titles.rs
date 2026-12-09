@@ -57,7 +57,9 @@ async fn import_from(store: &Store, db_path: &Path) -> Result<usize> {
         let title: String = row.get(1);
         let res = sqlx::query(
             "UPDATE sessions SET ai_title = ?1 \
-             WHERE session_id = ?2 AND (ai_title IS NULL OR ai_title = '')",
+             WHERE session_id = ?2 \
+               AND COALESCE(thread_source, 'user') != 'subagent' \
+               AND (ai_title IS NULL OR ai_title = '')",
         )
         .bind(&title)
         .bind(&id)

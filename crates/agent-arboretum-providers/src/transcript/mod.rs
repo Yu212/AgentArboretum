@@ -18,7 +18,8 @@ const COMPACT_MSG_CAP: usize = 8 * 1024;
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TranscriptEvent {
     /// "user" | "assistant" | "reasoning" | "tool_use" | "tool_result"
-    /// | "system" | "thinking" | "image" | "compact_summary" | "other"
+    /// | "system" | "thinking" | "image" | "compact_summary"
+    /// | "agent_activity" | "other"
     pub kind: String,
     pub ts_ms: i64,
     pub text: Option<String>,
@@ -35,6 +36,9 @@ pub struct TranscriptEvent {
     /// `{type:"image"}` content. Lets the UI render a thumbnail without
     /// re-reading the raw JSONL.
     pub image_data_url: Option<String>,
+    pub agent_thread_id: Option<String>,
+    pub agent_path: Option<String>,
+    pub agent_activity_kind: Option<String>,
     pub raw_offset: u64,
 }
 
@@ -82,10 +86,14 @@ pub fn read_transcript(
     byte_start: u64,
     byte_end: u64,
 ) -> Result<Vec<TranscriptEvent>> {
+    if provider == Provider::Agy {
+        return crate::agy::read_agy_transcript(path, byte_start, byte_end);
+    }
     let lines = read_segment_lines(path, byte_start, byte_end)?;
     Ok(match provider {
         Provider::Codex => codex::events(&lines),
         Provider::Claude => claude::events(&lines),
+        Provider::Agy => unreachable!(),
     })
 }
 
@@ -101,6 +109,7 @@ pub fn read_compaction(
     Ok(match provider {
         Provider::Codex => codex::compaction(&lines),
         Provider::Claude => claude::compaction(&lines),
+        Provider::Agy => CompactionDetail::default(),
     })
 }
 
@@ -201,7 +210,10 @@ impl ToolBuilder {
 /// "jump to source" features.
 fn read_segment_lines(path: &Path, byte_start: u64, byte_end: u64) -> Result<Vec<SegmentLine>> {
     let buf = read_byte_range(path, byte_start, byte_end).with_context(|| {
-        format!("reading segment {byte_start}..{byte_end} of {}", path.display())
+        format!(
+            "reading segment {byte_start}..{byte_end} of {}",
+            path.display()
+        )
     })?;
     let mut out = Vec::new();
     let mut line_start_in_seg = 0usize;

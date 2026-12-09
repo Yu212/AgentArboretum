@@ -35,6 +35,7 @@ export function GraphCanvas({ treeId, sessionId }: Props) {
   const selectNode = useUi((s) => s.selectNode);
   const selectedNodeId = useUi((s) => s.selectedNodeId);
   const compressLinear = useUi((s) => s.compressLinear);
+  const hideSide = useUi((s) => s.hideSide);
   const setCompressLinear = useUi((s) => s.setCompressLinear);
   const setCompressedChains = useUi((s) => s.setCompressedChains);
   const centerRequestId = useUi((s) => s.centerRequestId);
@@ -49,17 +50,74 @@ export function GraphCanvas({ treeId, sessionId }: Props) {
       sessionId ? api.getSessionView(sessionId) : api.getTreeView(treeId),
   });
 
+  const view = useMemo<TreeView | SessionView | undefined>(() => {
+    const data = viewQ.data;
+    if (!data) return data;
+
+    const sideSessionIds = new Set<string>();
+    if ("sessions" in data) {
+      for (const session of data.sessions) {
+        if (session.thread_source === "tui_side_chat") {
+          sideSessionIds.add(session.session_id);
+        }
+      }
+    } else if (data.thread_source === "tui_side_chat") {
+      sideSessionIds.add(data.session_id);
+    }
+
+    // Claude records side status per node; Codex records it per session.
+    // Normalize both into NodeView.is_sidechain so the existing purple card
+    // treatment and "side" pill apply consistently across providers.
+    const sideNodeIds = new Set(
+      data.nodes
+        .filter((node) => node.is_sidechain || sideSessionIds.has(node.session_id))
+        .map((node) => node.id),
+    );
+    const annotatedNodes = data.nodes.map((node) =>
+      sideNodeIds.has(node.id) && !node.is_sidechain
+        ? { ...node, is_sidechain: true }
+        : node,
+    );
+    const annotatedEdges = data.edges.map((edge) =>
+      sideNodeIds.has(edge.to) && !sideNodeIds.has(edge.from) && edge.kind !== "sidechain"
+        ? { ...edge, kind: "sidechain" as const }
+        : edge,
+    );
+
+    const visibleNodes = hideSide
+      ? annotatedNodes.filter((node) => !sideNodeIds.has(node.id))
+      : annotatedNodes;
+    const visibleIds = new Set(visibleNodes.map((node) => node.id));
+    const visibleEdges = hideSide
+      ? annotatedEdges.filter(
+          (edge) => visibleIds.has(edge.from) && visibleIds.has(edge.to),
+        )
+      : annotatedEdges;
+
+    if ("sessions" in data) {
+      return {
+        ...data,
+        sessions: hideSide
+          ? data.sessions.filter((session) => !sideSessionIds.has(session.session_id))
+          : data.sessions,
+        nodes: visibleNodes,
+        edges: visibleEdges,
+      };
+    }
+    return { ...data, nodes: visibleNodes, edges: visibleEdges };
+  }, [viewQ.data, hideSide]);
+
   // Re-layout only when the graph's *structure* changes (view switch, a
   // real node-count change, or compression toggle). Watcher refreshes that
   // don't change structure preserve the user's pan/zoom.
   const viewKey = sessionId ? `s:${sessionId}` : `t:${treeId}`;
-  const structureKey = viewQ.data
-    ? `${viewKey}:${viewQ.data.nodes.length}:${viewQ.data.edges.length}:${compressLinear ? 1 : 0}`
+  const structureKey = view
+    ? `${viewKey}:${view.nodes.length}:${view.edges.length}:${compressLinear ? 1 : 0}:${hideSide ? 1 : 0}`
     : "";
   const layoutP = useMemo(
     () =>
-      viewQ.data
-        ? layout(viewQ.data.nodes, viewQ.data.edges, compressLinear)
+      view
+        ? layout(view.nodes, view.edges, compressLinear)
         : Promise.resolve({ nodes: [] as GraphRFNode[], edges: [] as RFEdge[] }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [structureKey],
@@ -98,7 +156,7 @@ export function GraphCanvas({ treeId, sessionId }: Props) {
     );
   }, [selectedNodeId, setNodes]);
 
-  // Pan to the requested node when an *external* caller (LIVE NODES list,
+  // Pan to the requested node when an *external* caller (resume points list,
   // search hit jump, compaction continue, …) bumps `centerRequestId`. Plain
   // node clicks on the canvas don't bump it — node is already visible.
   useEffect(() => {
@@ -117,9 +175,15 @@ export function GraphCanvas({ treeId, sessionId }: Props) {
 
   // Arrow keys move focus along the graph structure.
   useEffect(() => {
+    if (selectedNodeId && view && !view.nodes.some((node) => node.id === selectedNodeId)) {
+      selectNode(null);
+    }
+  }, [selectedNodeId, view, selectNode]);
+
+  useEffect(() => {
     const handler = (e: KeyboardEvent) => {
       if (isEditable(e.target)) return;
-      if (!viewQ.data) return;
+      if (!view) return;
 
       // "0" / "Home" — reset zoom to 1 and recenter on the current view.
       if (e.key === "0" || e.key === "Home") {
@@ -132,12 +196,12 @@ export function GraphCanvas({ treeId, sessionId }: Props) {
       }
 
       if (!selectedNodeId) return;
-      const cur = viewQ.data.nodes.find((n) => n.id === selectedNodeId);
+      const cur = view.nodes.find((n) => n.id === selectedNodeId);
       if (!cur) return;
 
       const parentKey = effectiveParent(
-        viewQ.data.nodes,
-        viewQ.data.edges,
+        view.nodes,
+        view.edges,
         cur.id,
         cur.parent_id,
       );
@@ -149,13 +213,13 @@ export function GraphCanvas({ treeId, sessionId }: Props) {
             parentKey && !parentKey.startsWith("__root__:") ? parentKey : null;
           break;
         case "ArrowDown": {
-          const byParent = viewQ.data.nodes
+          const byParent = view.nodes
             .filter((n) => n.parent_id === selectedNodeId)
             .sort((a, b) => a.seq - b.seq);
           if (byParent.length > 0) {
             nextId = byParent[0].id;
           } else {
-            const outgoing = viewQ.data.edges.find((e2) => e2.from === selectedNodeId);
+            const outgoing = view.edges.find((e2) => e2.from === selectedNodeId);
             nextId = outgoing?.to ?? null;
           }
           break;
@@ -164,12 +228,12 @@ export function GraphCanvas({ treeId, sessionId }: Props) {
         case "ArrowRight": {
           if (!parentKey) break;
           const xOf = new Map(nodes.map((n) => [n.id, n.position.x]));
-          const sibs = viewQ.data.nodes
+          const sibs = view.nodes
             .filter(
               (n) =>
                 effectiveParent(
-                  viewQ.data!.nodes,
-                  viewQ.data!.edges,
+                  view.nodes,
+                  view.edges,
                   n.id,
                   n.parent_id,
                 ) === parentKey,
@@ -203,7 +267,7 @@ export function GraphCanvas({ treeId, sessionId }: Props) {
     };
     window.addEventListener("keydown", handler, true);
     return () => window.removeEventListener("keydown", handler, true);
-  }, [viewQ.data, selectedNodeId, nodes, getViewport, setCenter, selectNode]);
+  }, [view, selectedNodeId, nodes, getViewport, setCenter, selectNode]);
 
   // On view switch (tree → session or different tree) snap to the new
   // centroid keeping the user's current zoom. Watcher-driven node updates
@@ -230,7 +294,7 @@ export function GraphCanvas({ treeId, sessionId }: Props) {
   if (viewQ.isLoading) {
     return <div style={{ padding: 24, color: C.textDim }}>Loading…</div>;
   }
-  if (!viewQ.data || viewQ.data.nodes.length === 0) {
+  if (!view || view.nodes.length === 0) {
     return (
       <div style={{ padding: 24, color: C.textDim }}>
         (empty {sessionId ? "session" : "tree"})

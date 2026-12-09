@@ -12,8 +12,12 @@ export function useTreeListNav(filter: TreeFilter) {
   const selectedSessionId = useUi((s) => s.selectedSessionId);
   const selectedNodeId = useUi((s) => s.selectedNodeId);
   const searchQuery = useUi((s) => s.searchQuery);
+  const grouping = useUi((s) => s.treeListGrouping);
+  const hideSide = useUi((s) => s.hideSide);
+  const expandedTreeIds = useUi((s) => s.expandedTreeIds);
   const selectTree = useUi((s) => s.selectTree);
   const selectSession = useUi((s) => s.selectSession);
+  const toggleTreeExpanded = useUi((s) => s.toggleTreeExpanded);
 
   const treesQ = useQuery({
     queryKey: ["trees", filter],
@@ -33,22 +37,69 @@ export function useTreeListNav(filter: TreeFilter) {
           (a, b) => (b.latest_activity_ts ?? 0) - (a.latest_activity_ts ?? 0),
         )
       : [];
-    for (const t of sorted) {
+    let visible = sorted;
+    if (grouping === "directory") {
+      const groups = new Map<string, typeof sorted>();
+      const latest = new Map<string, number>();
+      for (const tree of sorted) {
+        const key = tree.primary_cwd ?? "__unknown_cwd__";
+        groups.set(key, [...(groups.get(key) ?? []), tree]);
+        latest.set(key, Math.max(latest.get(key) ?? 0, tree.latest_activity_ts ?? 0));
+      }
+      visible = [...groups.keys()]
+        .sort((a, b) => (latest.get(b) ?? 0) - (latest.get(a) ?? 0) || a.localeCompare(b))
+        .flatMap((key) => groups.get(key) ?? []);
+    }
+    for (const t of visible) {
       out.push({ kind: "tree", treeId: t.tree_id });
-      if (t.sessions.length > 1) {
-        for (const s of t.sessions) {
+      const sessions = hideSide
+        ? t.sessions.filter((session) => session.thread_source !== "tui_side_chat")
+        : t.sessions;
+      if (sessions.length > 1 && expandedTreeIds.includes(t.tree_id)) {
+        for (const s of sessions) {
           out.push({ kind: "session", treeId: t.tree_id, sessionId: s.session_id });
         }
       }
     }
     return out;
-  }, [treesQ.data]);
+  }, [treesQ.data, grouping, hideSide, expandedTreeIds]);
 
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
       if (isEditable(e.target)) return;
       if (selectedNodeId) return; // graph owns the keys once a node has focus
       if (searchQuery.trim()) return;
+      if (e.key === " " && !e.repeat) {
+        if (!selectedTreeId) return;
+        const tree = treesQ.data?.find((candidate) => candidate.tree_id === selectedTreeId);
+        const sessions = hideSide
+          ? tree?.sessions.filter((session) => session.thread_source !== "tui_side_chat")
+          : tree?.sessions;
+        if (!tree || !sessions || sessions.length <= 1) return;
+        toggleTreeExpanded(selectedTreeId);
+        e.preventDefault();
+        return;
+      }
+      if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+        if (!selectedTreeId) return;
+        const tree = treesQ.data?.find((candidate) => candidate.tree_id === selectedTreeId);
+        const sessions = hideSide
+          ? tree?.sessions.filter((session) => session.thread_source !== "tui_side_chat")
+          : tree?.sessions;
+        if (!tree || !sessions || sessions.length <= 1) return;
+        const expanded = expandedTreeIds.includes(selectedTreeId);
+        if (e.key === "ArrowRight" && !expanded) {
+          toggleTreeExpanded(selectedTreeId);
+          e.preventDefault();
+        } else if (e.key === "ArrowLeft" && selectedSessionId) {
+          selectSession(null);
+          e.preventDefault();
+        } else if (e.key === "ArrowLeft" && expanded) {
+          toggleTreeExpanded(selectedTreeId);
+          e.preventDefault();
+        }
+        return;
+      }
       if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
       if (rows.length === 0) return;
 
@@ -90,7 +141,11 @@ export function useTreeListNav(filter: TreeFilter) {
     selectedSessionId,
     selectedNodeId,
     searchQuery,
+    treesQ.data,
+    hideSide,
+    expandedTreeIds,
     selectTree,
     selectSession,
+    toggleTreeExpanded,
   ]);
 }

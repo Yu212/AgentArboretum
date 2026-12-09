@@ -5,10 +5,43 @@ import type { Provider } from "./../api/tauri";
 /// only "all" is meaningful; when a tree is selected "tree" narrows; when a
 /// session is selected "session" narrows further.
 export type SearchScope = "all" | "tree" | "session";
+export type TreeListGrouping = "recent" | "directory";
+
+const PREFS_KEY = "agent-arboretum:list-prefs";
+
+function loadListPrefs(): { cwdPattern: string; treeListGrouping: TreeListGrouping } {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(PREFS_KEY) ?? "{}") as {
+      cwdPattern?: unknown;
+      treeListGrouping?: unknown;
+    };
+    return {
+      cwdPattern: typeof parsed.cwdPattern === "string" ? parsed.cwdPattern : "",
+      treeListGrouping:
+        parsed.treeListGrouping === "directory" ? "directory" : "recent",
+    };
+  } catch {
+    return { cwdPattern: "", treeListGrouping: "recent" };
+  }
+}
+
+function saveListPrefs(cwdPattern: string, treeListGrouping: TreeListGrouping) {
+  try {
+    localStorage.setItem(PREFS_KEY, JSON.stringify({ cwdPattern, treeListGrouping }));
+  } catch {
+    // Persistence is a convenience; filtering still works without storage.
+  }
+}
+
+const initialListPrefs = loadListPrefs();
 
 interface UiState {
   providerFilter: Provider | null;
   daysWindow: number; // 0 means "no time filter"
+  cwdPattern: string;
+  treeListGrouping: TreeListGrouping;
+  hideSide: boolean;
+  expandedTreeIds: string[];
 
   /// Three-level focus.
   ///   selectedTreeId    null = nothing picked
@@ -27,7 +60,7 @@ interface UiState {
 
   /// Bumped whenever the graph canvas should pan to `centerOnNodeId`. Plain
   /// node clicks on the canvas DON'T bump this — only programmatic jumps
-  /// (LIVE NODES list, search hit, compaction continue, …) do.
+  /// (resume points list, search hit, compaction continue, …) do.
   centerRequestId: number;
   centerOnNodeId: string | null;
 
@@ -42,6 +75,10 @@ interface UiState {
 
   setProviderFilter: (p: Provider | null) => void;
   setDaysWindow: (d: number) => void;
+  setCwdPattern: (pattern: string) => void;
+  setTreeListGrouping: (grouping: TreeListGrouping) => void;
+  setHideSide: (hide: boolean) => void;
+  toggleTreeExpanded: (treeId: string) => void;
   setSearchQuery: (q: string) => void;
   setSearchScope: (s: SearchScope) => void;
   setCompressLinear: (v: boolean) => void;
@@ -61,6 +98,10 @@ interface UiState {
 export const useUi = create<UiState>((set, get) => ({
   providerFilter: null,
   daysWindow: 30,
+  cwdPattern: initialListPrefs.cwdPattern,
+  treeListGrouping: initialListPrefs.treeListGrouping,
+  hideSide: false,
+  expandedTreeIds: [],
 
   selectedTreeId: null,
   selectedSessionId: null,
@@ -75,6 +116,21 @@ export const useUi = create<UiState>((set, get) => ({
 
   setProviderFilter: (p) => set({ providerFilter: p }),
   setDaysWindow: (d) => set({ daysWindow: d }),
+  setCwdPattern: (cwdPattern) => {
+    saveListPrefs(cwdPattern, get().treeListGrouping);
+    set({ cwdPattern });
+  },
+  setTreeListGrouping: (treeListGrouping) => {
+    saveListPrefs(get().cwdPattern, treeListGrouping);
+    set({ treeListGrouping });
+  },
+  setHideSide: (hideSide) => set({ hideSide }),
+  toggleTreeExpanded: (treeId) =>
+    set((state) => ({
+      expandedTreeIds: state.expandedTreeIds.includes(treeId)
+        ? state.expandedTreeIds.filter((id) => id !== treeId)
+        : [...state.expandedTreeIds, treeId],
+    })),
   setSearchQuery: (q) => set({ searchQuery: q }),
   setSearchScope: (s) => set({ searchScope: s }),
   setCompressLinear: (v) => set({ compressLinear: v }),
@@ -87,15 +143,25 @@ export const useUi = create<UiState>((set, get) => ({
       selectedNodeId: null,
     }),
   selectSession: (sessionId) =>
-    set({ selectedSessionId: sessionId, selectedNodeId: null }),
+    set((state) => ({
+      selectedSessionId: sessionId,
+      selectedNodeId: null,
+      expandedTreeIds:
+        sessionId && state.selectedTreeId && !state.expandedTreeIds.includes(state.selectedTreeId)
+          ? [...state.expandedTreeIds, state.selectedTreeId]
+          : state.expandedTreeIds,
+    })),
   selectNode: (nodeId) => set({ selectedNodeId: nodeId }),
 
   focusNode: (treeId, sessionId, nodeId) =>
-    set({
+    set((state) => ({
       selectedTreeId: treeId,
       selectedSessionId: sessionId,
       selectedNodeId: nodeId,
       centerOnNodeId: nodeId,
       centerRequestId: get().centerRequestId + 1,
-    }),
+      expandedTreeIds: state.expandedTreeIds.includes(treeId)
+        ? state.expandedTreeIds
+        : [...state.expandedTreeIds, treeId],
+    })),
 }));

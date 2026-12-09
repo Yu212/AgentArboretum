@@ -29,6 +29,7 @@ export function ActionsBar(props: Props) {
   const cwdExists = !!props.cwd;
   const wezOk = wez.data?.available ?? false;
   const canSpawn = cwdExists && wezOk;
+  const canFork = props.provider !== "agy";
   const tooltip = !cwdExists
     ? "cwd missing on disk"
     : !wezOk
@@ -98,14 +99,16 @@ export function ActionsBar(props: Props) {
             {busy === "resume" ? "…" : "Resume"}
           </Button>
         )}
-        <Button
-          onClick={() => spawn("fork")}
-          disabled={!canSpawn || !!busy}
-          title={tooltip}
-        >
-          {busy === "fork" ? "…" : "Fork from here"}
-        </Button>
-        <Button onClick={copyPath}>Copy JSONL path</Button>
+        {canFork && (
+          <Button
+            onClick={() => spawn("fork")}
+            disabled={!canSpawn || !!busy}
+            title={tooltip}
+          >
+            {busy === "fork" ? "…" : "Fork from here"}
+          </Button>
+        )}
+        <Button onClick={copyPath}>Copy log path</Button>
         <Button onClick={() => setShowHandoff((v) => !v)}>
           Handoff {showHandoff ? "▾" : "▸"}
         </Button>

@@ -88,7 +88,7 @@ function NodeRenderer({ data }: NodeProps<GraphRFNode>) {
         )}
         {isLive && (
           <Pill color={C.ok} filled>
-            live
+            resume
           </Pill>
         )}
         <span style={{ flex: 1 }} />

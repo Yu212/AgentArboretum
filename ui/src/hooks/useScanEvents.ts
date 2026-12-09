@@ -28,6 +28,8 @@ export function useScanEvents(): {
         qc.invalidateQueries({ queryKey: ["trees"] });
         qc.invalidateQueries({ queryKey: ["tree-view"] });
         qc.invalidateQueries({ queryKey: ["session-view"] });
+        qc.invalidateQueries({ queryKey: ["node"] });
+        qc.invalidateQueries({ queryKey: ["node-agents"] });
         qc.invalidateQueries({ queryKey: ["providers"] });
         qc.invalidateQueries({ queryKey: ["search"] });
       }),

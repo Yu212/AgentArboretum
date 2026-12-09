@@ -5,12 +5,17 @@ import { Hint } from "../components/Hint";
 import { ProviderDot } from "../components/ProviderDot";
 import { C, MONO } from "../theme";
 import { useUi } from "../state/store";
+import { pathPatternError } from "../utils/pathFilter";
 
 export function SearchPanel({ query }: { query: string }) {
   const focusNode = useUi((s) => s.focusNode);
   const selectedTreeId = useUi((s) => s.selectedTreeId);
   const selectedSessionId = useUi((s) => s.selectedSessionId);
   const searchScope = useUi((s) => s.searchScope);
+  const cwdPattern = useUi((s) => s.cwdPattern);
+  const activeCwdPattern = cwdPattern.trim() && !pathPatternError(cwdPattern)
+    ? cwdPattern.trim()
+    : undefined;
   const [debounced, setDebounced] = useState(query);
   useEffect(() => {
     const id = setTimeout(() => setDebounced(query), 80);
@@ -35,8 +40,8 @@ export function SearchPanel({ query }: { query: string }) {
 
   const q = useQuery({
     enabled: debounced.trim().length > 0,
-    queryKey: ["search", debounced, sessionScope?.join(",") ?? "all"],
-    queryFn: () => api.search(debounced, { limit: 80, sessionScope }),
+    queryKey: ["search", debounced, sessionScope?.join(",") ?? "all", activeCwdPattern ?? "all-cwds"],
+    queryFn: () => api.search(debounced, { limit: 80, sessionScope, cwdPattern: activeCwdPattern }),
   });
 
   if (q.isLoading) return <Hint>searching…</Hint>;

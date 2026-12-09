@@ -13,11 +13,14 @@
     "@tauri-apps/api": "^2",
     "@xyflow/react": "^12.4.0",
     "elkjs": "^0.9.3",
+    "katex": "^0.19.1",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "react-markdown": "^10.1.0",
     "react-resizable-panels": "^2.1.9",
+    "rehype-katex": "^7.0.1",
     "remark-gfm": "^4.0.1",
+    "remark-math": "^6.0.0",
     "zustand": "^5.0.0"
   },
   "devDependencies": {

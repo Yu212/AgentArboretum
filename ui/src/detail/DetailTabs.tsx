@@ -9,14 +9,20 @@ import { ToolTraceView } from "./ToolTraceView";
 import { RawView } from "./RawView";
 import { CompactionView } from "./CompactionView";
 import { RollbackView } from "./RollbackView";
+import { AgentsView } from "./AgentsView";
 
-type Tab = "transcript" | "tools" | "raw" | "compaction" | "rollback";
+type Tab = "transcript" | "agents" | "tools" | "raw" | "compaction" | "rollback";
 
 export function DetailTabs({ nodeId }: { nodeId: string }) {
   const nodeQ = useQuery({
     queryKey: ["node", nodeId],
     queryFn: () => api.getNode(nodeId),
   });
+  const agentsQ = useQuery({
+    queryKey: ["node-agents", nodeId],
+    queryFn: () => api.getNodeAgents(nodeId),
+  });
+  const agentCount = agentsQ.data?.agents.length ?? 0;
   const kind = nodeQ.data?.kind;
   const isCompact = kind === "compact_boundary";
   const isRollback = kind === "rollback_marker";
@@ -49,6 +55,11 @@ export function DetailTabs({ nodeId }: { nodeId: string }) {
           Transcript
           {nodeQ.data && <span style={tabBadge}>{nodeQ.data.events.length}</span>}
         </TabButton>
+        {agentCount > 0 && (
+          <TabButton active={tab === "agents"} onClick={() => setTab("agents")}>
+            Agents <span style={tabBadge}>{agentCount}</span>
+          </TabButton>
+        )}
         {!isMarker && (
           <TabButton active={tab === "tools"} onClick={() => setTab("tools")}>
             Tools
@@ -74,6 +85,11 @@ export function DetailTabs({ nodeId }: { nodeId: string }) {
           <div style={{ flex: 1, minHeight: 0, overflow: "auto" }}>
             {tab === "compaction" && isCompact && <CompactionView nodeId={nodeId} />}
             {tab === "rollback" && isRollback && <RollbackView nodeId={nodeId} />}
+            {tab === "agents" && agentsQ.isLoading && <Hint>loading agents…</Hint>}
+            {tab === "agents" && agentsQ.error && (
+              <Hint tone="error">error: {String(agentsQ.error)}</Hint>
+            )}
+            {tab === "agents" && agentsQ.data && <AgentsView data={agentsQ.data} />}
             {nodeQ.data && tab === "tools" && <ToolTraceView detail={nodeQ.data} />}
             {tab === "raw" && <RawView nodeId={nodeId} />}
           </div>

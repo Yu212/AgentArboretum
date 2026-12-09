@@ -2,7 +2,9 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import "@xyflow/react/dist/style.css";
+import "katex/dist/katex.min.css";
 import App from "./App";
+import "./katex.css";
 
 const queryClient = new QueryClient({
   defaultOptions: {

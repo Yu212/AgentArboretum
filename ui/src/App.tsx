@@ -1,5 +1,5 @@
 import { ReactFlowProvider } from "@xyflow/react";
-import { useEffect, useMemo } from "react";
+import { useDeferredValue, useEffect, useMemo } from "react";
 import { Panel, PanelGroup, PanelResizeHandle } from "react-resizable-panels";
 import type { TreeFilter } from "./api/tauri";
 import { FilterBar } from "./chrome/FilterBar";
@@ -12,6 +12,7 @@ import { useScanEvents } from "./hooks/useScanEvents";
 import { useTreeListNav } from "./hooks/useTreeListNav";
 import { useUi } from "./state/store";
 import { C } from "./theme";
+import { pathPatternError } from "./utils/pathFilter";
 
 export default function App() {
   // Disable WebView native right-click menu (reload / inspect in dev).
@@ -25,6 +26,8 @@ export default function App() {
 
   const providerFilter = useUi((s) => s.providerFilter);
   const daysWindow = useUi((s) => s.daysWindow);
+  const cwdPattern = useUi((s) => s.cwdPattern);
+  const deferredCwdPattern = useDeferredValue(cwdPattern);
   const selectedTreeId = useUi((s) => s.selectedTreeId);
   const selectedSessionId = useUi((s) => s.selectedSessionId);
 
@@ -32,8 +35,14 @@ export default function App() {
     const f: TreeFilter = {};
     if (providerFilter) f.provider = providerFilter;
     if (daysWindow > 0) f.since_ts = Date.now() - daysWindow * 86_400_000;
+    if (
+      deferredCwdPattern.trim() &&
+      !pathPatternError(deferredCwdPattern)
+    ) {
+      f.cwd_pattern = deferredCwdPattern.trim();
+    }
     return f;
-  }, [providerFilter, daysWindow]);
+  }, [providerFilter, daysWindow, deferredCwdPattern]);
 
   useTreeListNav(filter);
 
@@ -83,7 +92,7 @@ export default function App() {
 
 const sidePanelStyle: React.CSSProperties = {
   background: C.bgPanel,
-  padding: 12,
+  padding: "12px 8px",
   overflow: "auto",
   display: "flex",
   flexDirection: "column",

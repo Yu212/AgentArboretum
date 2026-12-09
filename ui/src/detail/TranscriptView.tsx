@@ -35,6 +35,7 @@ export function TranscriptView({ detail }: { detail: NodeDetail }) {
     });
 
   const [renderMarkdown, setRenderMarkdown] = useState(true);
+  const [renderTex, setRenderTex] = useState(true);
 
   const filtered = merged.filter((m) => visible.has(m.key));
 
@@ -49,6 +50,8 @@ export function TranscriptView({ detail }: { detail: NodeDetail }) {
         toggle={toggle}
         renderMarkdown={renderMarkdown}
         setRenderMarkdown={setRenderMarkdown}
+        renderTex={renderTex}
+        setRenderTex={setRenderTex}
       />
       <div
         style={{
@@ -63,7 +66,12 @@ export function TranscriptView({ detail }: { detail: NodeDetail }) {
       >
         {filtered.length === 0 && <Hint>(all kinds filtered out)</Hint>}
         {filtered.map((m) => (
-          <EventBlock key={m.id} merged={m} renderMarkdown={renderMarkdown} />
+          <EventBlock
+            key={m.id}
+            merged={m}
+            renderMarkdown={renderMarkdown}
+            renderTex={renderTex}
+          />
         ))}
       </div>
     </div>

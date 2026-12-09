@@ -23,11 +23,7 @@ pub const MAX_LINE_BYTES: usize = 64 * 1024 * 1024;
 /// Lines longer than [`MAX_LINE_BYTES`] are skipped with a `tracing::warn` and
 /// the callback is not invoked for them; the offset still advances past them.
 /// Returns the byte offset reached at EOF.
-pub fn stream_jsonl_lines<F>(
-    path: &Path,
-    start_offset: u64,
-    mut on_line: F,
-) -> Result<u64>
+pub fn stream_jsonl_lines<F>(path: &Path, start_offset: u64, mut on_line: F) -> Result<u64>
 where
     F: FnMut(u64, u64, &[u8]),
 {
@@ -155,5 +151,38 @@ pub fn append_capped(dst: &mut String, src: &str, cap: usize) {
         }
         dst.push_str(&src[..idx]);
         dst.push('…');
+    }
+}
+
+/// Codex serializes some application-generated context as `role=user` even
+/// though it is not a message authored by the user. Newer rollouts no longer
+/// emit the parallel `event_msg.user_message`, so callers that consume
+/// `response_item.message` must explicitly exclude these wrappers.
+pub(crate) fn is_synthetic_user_context(text: &str) -> bool {
+    let text = text.trim_start();
+    text.starts_with("<environment_context>")
+        || text.starts_with("# AGENTS.md instructions")
+        || text.starts_with("<codex_internal_context")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_synthetic_user_context;
+
+    #[test]
+    fn distinguishes_user_prompts_from_generated_context() {
+        assert!(is_synthetic_user_context(
+            "<environment_context>...</environment_context>"
+        ));
+        assert!(is_synthetic_user_context(
+            "# AGENTS.md instructions\n<INSTRUCTIONS>"
+        ));
+        assert!(is_synthetic_user_context(
+            "<codex_internal_context source=\"goal\">continue"
+        ));
+        assert!(!is_synthetic_user_context("continue"));
+        assert!(!is_synthetic_user_context(
+            "Please inspect <environment_context>"
+        ));
     }
 }

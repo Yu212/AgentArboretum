@@ -23,6 +23,7 @@ serde_json = { version = "1", features = ["raw_value"] }
 anyhow     = "1"
 tokio      = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
 sqlx       = { version = "0.8", default-features = false, features = ["sqlite", "runtime-tokio"] }
+rusqlite   = "0.32"
 chrono     = { version = "0.4", default-features = false, features = ["serde", "clock"] }
 walkdir    = "2"
 nucleo-matcher = "0.3"
@@ -30,6 +31,7 @@ notify     = "8"
 notify-debouncer-full = "0.5"
 tracing    = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+globset    = "0.4"
 
 [profile.release]
 opt-level = 3

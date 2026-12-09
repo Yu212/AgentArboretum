@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 
-export type Provider = "codex" | "claude";
+export type Provider = "codex" | "claude" | "agy";
 
 // =============================================================================
 // Vocabulary
@@ -25,7 +25,7 @@ export interface TreeFilter {
   provider?: Provider | null;
   since_ts?: number | null;
   until_ts?: number | null;
-  cwd_prefix?: string | null;
+  cwd_pattern?: string | null;
 }
 
 export interface SessionSummary {
@@ -38,6 +38,7 @@ export interface SessionSummary {
   node_count: number;
   first_ts: number | null;
   last_ts: number | null;
+  thread_source: string;
   forked_from_session: string | null;
 }
 
@@ -46,9 +47,19 @@ export interface TreeSummary {
   title: string;
   provider: Provider;
   latest_activity_ts: number | null;
+  primary_cwd: string | null;
   session_count: number;
+  main_session_count: number;
+  side_session_count: number;
   node_count: number;
   sessions: SessionSummary[];
+}
+
+export interface DirectorySummary {
+  path: string;
+  session_count: number;
+  tree_count: number;
+  latest_activity_ts: number | null;
 }
 
 /// Kinds emitted by the backend.
@@ -89,6 +100,7 @@ export interface EdgeView {
 export interface TreeSession {
   session_id: string;
   provider: Provider;
+  thread_source: string;
   title: string;
   cwd: string | null;
   file_path: string;
@@ -107,6 +119,7 @@ export interface SessionView {
   session_id: string;
   tree_id: string;
   provider: Provider;
+  thread_source: string;
   title: string;
   cwd: string | null;
   file_path: string;
@@ -130,6 +143,7 @@ export interface TranscriptEvent {
     | "thinking"
     | "image"
     | "compact_summary"
+    | "agent_activity"
     | "other";
   ts_ms: number;
   text: string | null;
@@ -141,7 +155,44 @@ export interface TranscriptEvent {
   tool_duration_ms: number | null;
   tool_interrupted: boolean;
   image_data_url: string | null;
+  agent_thread_id: string | null;
+  agent_path: string | null;
+  agent_activity_kind: string | null;
   raw_offset: number;
+}
+
+export interface AgentUsageSummary {
+  input: number;
+  cached: number;
+  output: number;
+}
+
+export interface AgentSummary {
+  session_id: string;
+  parent_session_id: string | null;
+  direct: boolean;
+  agent_path: string | null;
+  nickname: string | null;
+  depth: number | null;
+  status: "running" | "completed" | "aborted" | "interrupted" | "unknown";
+  model: string | null;
+  effort: string | null;
+  cwd: string | null;
+  task: string | null;
+  result: string | null;
+  started_at: number | null;
+  ended_at: number | null;
+  duration_ms: number | null;
+  time_to_first_token_ms: number | null;
+  node_count: number;
+  live_node_id: string | null;
+  tool_count: number;
+  usage: AgentUsageSummary;
+}
+
+export interface NodeAgents {
+  node_id: string;
+  agents: AgentSummary[];
 }
 
 export interface ToolEvent {
@@ -232,22 +283,30 @@ export const api = {
   listProviders: () => invoke<ProviderStatus[]>("list_providers"),
   listTrees: (filter: TreeFilter = {}) =>
     invoke<TreeSummary[]>("list_trees", { filter }),
+  listDirectories: (filter: TreeFilter = {}) =>
+    invoke<DirectorySummary[]>("list_directories", { filter }),
   getTreeView: (treeId: string) =>
     invoke<TreeView>("get_tree_view", { treeId }),
   getSessionView: (sessionId: string) =>
     invoke<SessionView>("get_session_view", { sessionId }),
   getNode: (nodeId: string) => invoke<NodeDetail>("get_node", { nodeId }),
+  getNodeAgents: (nodeId: string) =>
+    invoke<NodeAgents>("get_node_agents", { nodeId }),
   getRawSegment: (nodeId: string) =>
     invoke<string>("get_raw_segment", { nodeId }),
   getCompaction: (nodeId: string) =>
     invoke<CompactionResult>("get_compaction", { nodeId }),
   getRollback: (nodeId: string) =>
     invoke<RollbackResult>("get_rollback", { nodeId }),
-  search: (query: string, opts: { limit?: number; sessionScope?: string[] } = {}) =>
+  search: (
+    query: string,
+    opts: { limit?: number; sessionScope?: string[]; cwdPattern?: string } = {},
+  ) =>
     invoke<SearchHit[]>("search", {
       query,
       limit: opts.limit ?? 50,
       sessionScope: opts.sessionScope ?? null,
+      cwdPattern: opts.cwdPattern ?? null,
     }),
   checkWezterm: () => invoke<WezTermStatus>("check_wezterm"),
   spawnSession: (args: {

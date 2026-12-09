@@ -1,26 +1,35 @@
 import { useQuery } from "@tanstack/react-query";
-import { useMemo } from "react";
+import { useEffect, useMemo } from "react";
 import { api, type SessionSummary, type TreeFilter, type TreeSummary } from "../api/tauri";
 import { PlainButton } from "../components/Button";
 import { Hint } from "../components/Hint";
 import { ProviderDot } from "../components/ProviderDot";
-import { C } from "../theme";
-import { useUi } from "../state/store";
 import { SearchPanel } from "../search/SearchPanel";
+import { useUi } from "../state/store";
+import { C, MONO, providerColor } from "../theme";
+import { compactPath } from "../utils/pathFilter";
+import { relTime } from "../utils/time";
 
 interface Props {
   filter: TreeFilter;
+}
+
+interface DirectoryGroup {
+  path: string | null;
+  trees: TreeSummary[];
+  latest: number;
 }
 
 export function TreeList({ filter }: Props) {
   const searchQuery = useUi((s) => s.searchQuery);
   const selectedTreeId = useUi((s) => s.selectedTreeId);
   const selectedSessionId = useUi((s) => s.selectedSessionId);
+  const grouping = useUi((s) => s.treeListGrouping);
+  const hideSide = useUi((s) => s.hideSide);
+  const expandedTreeIds = useUi((s) => s.expandedTreeIds);
   const selectTree = useUi((s) => s.selectTree);
   const selectSession = useUi((s) => s.selectSession);
-  const setSearchQuery = useUi((s) => s.setSearchQuery);
-  const searchScope = useUi((s) => s.searchScope);
-  const setSearchScope = useUi((s) => s.setSearchScope);
+  const toggleTreeExpanded = useUi((s) => s.toggleTreeExpanded);
 
   const treesQ = useQuery({
     queryKey: ["trees", filter],
@@ -33,75 +42,89 @@ export function TreeList({ filter }: Props) {
     return xs;
   }, [treesQ.data]);
 
+  const directoryGroups = useMemo<DirectoryGroup[]>(() => {
+    const groups = new Map<string, DirectoryGroup>();
+    for (const tree of trees) {
+      const key = tree.primary_cwd ?? "__unknown_cwd__";
+      const group = groups.get(key) ?? {
+        path: tree.primary_cwd,
+        trees: [],
+        latest: 0,
+      };
+      group.trees.push(tree);
+      group.latest = Math.max(group.latest, tree.latest_activity_ts ?? 0);
+      groups.set(key, group);
+    }
+    return [...groups.values()].sort(
+      (a, b) => b.latest - a.latest || (a.path ?? "").localeCompare(b.path ?? ""),
+    );
+  }, [trees]);
+
+  useEffect(() => {
+    if (!treesQ.data || !selectedTreeId) return;
+    if (!treesQ.data.some((tree) => tree.tree_id === selectedTreeId)) selectTree(null);
+  }, [treesQ.data, selectedTreeId, selectTree]);
+
+  useEffect(() => {
+    if (!hideSide || !selectedSessionId || !treesQ.data) return;
+    const selected = treesQ.data
+      .flatMap((tree) => tree.sessions)
+      .find((session) => session.session_id === selectedSessionId);
+    if (selected?.thread_source === "tui_side_chat") selectSession(null);
+  }, [hideSide, selectedSessionId, treesQ.data, selectSession]);
+
   return (
     <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
       <h3 style={railH}>
         {searchQuery.trim()
           ? "SEARCH RESULTS"
-          : `TREES${treesQ.data ? ` (${treesQ.data.length})` : ""}`}
+          : `${grouping === "directory" ? "DIRECTORIES" : "TREES"}${
+              treesQ.data ? ` (${treesQ.data.length})` : ""
+            }`}
       </h3>
-      <input
-        value={searchQuery}
-        onChange={(e) => setSearchQuery(e.target.value)}
-        placeholder="fuzzy search…  ('foo for exact match)"
-        style={{
-          background: C.bgInput,
-          color: C.text,
-          border: `1px solid ${C.border}`,
-          borderRadius: 4,
-          padding: "4px 8px",
-          fontSize: 12,
-          marginBottom: 4,
-        }}
-      />
-      {searchQuery.trim() && selectedTreeId && (
-        <div style={{ display: "flex", gap: 4, marginBottom: 6 }}>
-          <ScopeChip active={searchScope === "all"} onClick={() => setSearchScope("all")}>
-            all
-          </ScopeChip>
-          <ScopeChip
-            active={searchScope === "tree"}
-            onClick={() => setSearchScope("tree")}
-          >
-            this tree
-          </ScopeChip>
-          {selectedSessionId && (
-            <ScopeChip
-              active={searchScope === "session"}
-              onClick={() => setSearchScope("session")}
-            >
-              this session
-            </ScopeChip>
-          )}
-        </div>
-      )}
-      <div
-        style={{
-          // overflow-y only: text rows that would overflow horizontally get
-          // truncated with ellipsis instead of triggering a horizontal
-          // scroll on the entire list.
-          overflowY: "auto",
-          overflowX: "hidden",
-          flex: 1,
-          paddingRight: 4,
-          minWidth: 0,
-        }}
-      >
+      <div style={scrollList}>
         {searchQuery.trim() ? (
           <SearchPanel query={searchQuery} />
         ) : (
           <>
             {treesQ.isLoading && <Hint>loading…</Hint>}
-            {trees.map((t) => (
-              <TreeRow
-                key={t.tree_id}
-                tree={t}
-                selectedTreeId={selectedTreeId}
-                selectedSessionId={selectedSessionId}
-                onSelectTree={selectTree}
-                onSelectSession={selectSession}
-              />
-            ))}
+            {treesQ.error && <Hint tone="error">error: {String(treesQ.error)}</Hint>}
+            {grouping === "recent"
+              ? trees.map((tree) => (
+                  <TreeRow
+                    key={tree.tree_id}
+                    tree={tree}
+                    hideSide={hideSide}
+                    showDirectory
+                    expanded={expandedTreeIds.includes(tree.tree_id)}
+                    selectedTreeId={selectedTreeId}
+                    selectedSessionId={selectedSessionId}
+                    onToggle={() => toggleTreeExpanded(tree.tree_id)}
+                    onSelectTree={selectTree}
+                    onSelectSession={selectSession}
+                  />
+                ))
+              : directoryGroups.map((group) => {
+                  const key = group.path ?? "__unknown_cwd__";
+                  return (
+                    <DirectorySection key={key} group={group}>
+                      {group.trees.map((tree) => (
+                        <TreeRow
+                          key={tree.tree_id}
+                          tree={tree}
+                          hideSide={hideSide}
+                          showDirectory={false}
+                          expanded={expandedTreeIds.includes(tree.tree_id)}
+                          selectedTreeId={selectedTreeId}
+                          selectedSessionId={selectedSessionId}
+                          onToggle={() => toggleTreeExpanded(tree.tree_id)}
+                          onSelectTree={selectTree}
+                          onSelectSession={selectSession}
+                        />
+                      ))}
+                    </DirectorySection>
+                  );
+                })}
             {treesQ.data && treesQ.data.length === 0 && (
               <Hint>no trees match the current filter.</Hint>
             )}
@@ -112,67 +135,159 @@ export function TreeList({ filter }: Props) {
   );
 }
 
+function DirectorySection({
+  group,
+  children,
+}: {
+  group: DirectoryGroup;
+  children: React.ReactNode;
+}) {
+  const label = group.path ? compactPath(group.path, 3) : "Unknown directory";
+  return (
+    <section style={{ borderBottom: `1px solid ${C.border}` }}>
+      <div
+        title={group.path ?? "cwd was not recorded"}
+        style={{
+          width: "100%",
+          minWidth: 0,
+          display: "flex",
+          alignItems: "center",
+          gap: 5,
+          padding: "4px 6px",
+          color: C.text,
+          background: "transparent",
+          border: 0,
+          textAlign: "left",
+          fontSize: 12,
+          fontWeight: 600,
+          fontFamily: MONO,
+        }}
+      >
+        <span style={ellipsisFlex}>{label}</span>
+        <span
+          style={{
+            color: C.textFaint,
+            fontSize: 10,
+            fontWeight: 400,
+            flexShrink: 0,
+          }}
+        >
+          {group.trees.length} trees
+        </span>
+      </div>
+      <div style={{ marginTop: 4 }}>{children}</div>
+    </section>
+  );
+}
+
 function TreeRow({
   tree,
+  hideSide,
+  showDirectory,
+  expanded,
   selectedTreeId,
   selectedSessionId,
+  onToggle,
   onSelectTree,
   onSelectSession,
 }: {
   tree: TreeSummary;
+  hideSide: boolean;
+  showDirectory: boolean;
+  expanded: boolean;
   selectedTreeId: string | null;
   selectedSessionId: string | null;
+  onToggle: () => void;
   onSelectTree: (id: string) => void;
   onSelectSession: (id: string) => void;
 }) {
-  // Show sessions only when this tree (or one of its sessions) is in focus.
-  // Other trees stay collapsed to keep the list compact.
+  const visibleSessions = hideSide
+    ? tree.sessions.filter((session) => session.thread_source !== "tui_side_chat")
+    : tree.sessions;
   const isThisTreeInFocus = selectedTreeId === tree.tree_id;
-  const showSessions = tree.sessions.length > 1 && isThisTreeInFocus;
+  const showSessions = visibleSessions.length > 1 && expanded;
   const treeRowActive = isThisTreeInFocus && !selectedSessionId;
+  const activity = tree.latest_activity_ts ? relTime(tree.latest_activity_ts) : "unknown time";
+  const visibleNodeCount = hideSide
+    ? visibleSessions.reduce((sum, session) => sum + session.node_count, 0)
+    : tree.node_count;
 
   return (
-    <div style={{ marginBottom: 1 }}>
-      <PlainButton
-        onClick={() => onSelectTree(tree.tree_id)}
-        style={{
-          width: "100%",
-          textAlign: "left",
-          background: treeRowActive ? C.accent : "transparent",
-          color: treeRowActive ? C.text : C.textMuted,
-          border: "none",
-          borderRadius: 4,
-          padding: "4px 6px",
-          cursor: "pointer",
-          fontSize: 12,
-          display: "flex",
-          gap: 6,
-          alignItems: "center",
-          lineHeight: 1.3,
-          minWidth: 0,
-        }}
-      >
-        <ProviderDot provider={tree.provider} />
-        <span style={ellipsisFlex}>{tree.title}</span>
-        {tree.session_count > 1 && (
-          <span style={{ color: C.textFaint, fontSize: 10 }}>
-            {tree.session_count}×
-          </span>
-        )}
-        <span style={{ color: C.textFaint, fontSize: 10 }}>{tree.node_count}</span>
-      </PlainButton>
-      {showSessions && (
-        <div
+    <div style={{ marginBottom: 2 }}>
+      <div style={{ display: "flex", alignItems: "stretch", minWidth: 0 }}>
+        <PlainButton
+          onClick={() => onSelectTree(tree.tree_id)}
+          title={tree.title}
           style={{
-            marginLeft: 8,
-            paddingLeft: 4,
+            flex: 1,
+            minWidth: 0,
+            textAlign: "left",
+            background: treeRowActive ? C.accent : "transparent",
+            color: treeRowActive ? C.text : C.textMuted,
+            border: "none",
+            borderRadius: 4,
+            padding: "3px 5px",
+            cursor: "pointer",
+            display: "flex",
+            flexDirection: "column",
+            gap: 2,
           }}
         >
-          {tree.sessions.map((s) => (
+          <span
+            style={{ width: "100%", display: "flex", gap: 6, alignItems: "center", minWidth: 0 }}
+          >
+            {visibleSessions.length > 1 ? (
+              <span
+                title={expanded ? "hide sessions" : "show sessions"}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  onToggle();
+                }}
+                style={{
+                  width: 8,
+                  flexShrink: 0,
+                  color: providerColor(tree.provider),
+                  cursor: "pointer",
+                  fontSize: 10,
+                  lineHeight: 1,
+                  display: "inline-flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+              >
+                {expanded ? "▼" : "▶"}
+              </span>
+            ) : (
+              <ProviderDot provider={tree.provider} />
+            )}
+            <span style={{ ...ellipsisFlex, fontSize: 12, lineHeight: 1.25 }}>{tree.title}</span>
+          </span>
+          <span
+            style={{ width: "100%", display: "flex", gap: 5, color: C.textFaint, fontSize: 9, minWidth: 0 }}
+          >
+            <span style={{ flexShrink: 0 }}>{activity}</span>
+            {showDirectory && tree.primary_cwd && (
+              <span title={tree.primary_cwd} style={ellipsisFlex}>
+                {compactPath(tree.primary_cwd)}
+              </span>
+            )}
+            <span style={{ marginLeft: "auto", flexShrink: 0 }}>
+              {hideSide ? visibleSessions.length : tree.main_session_count} sessions
+              {!hideSide && tree.side_session_count > 0
+                ? ` · ${tree.side_session_count} side`
+                : ""}
+              {` · ${visibleNodeCount} nodes`}
+            </span>
+          </span>
+        </PlainButton>
+      </div>
+      {showSessions && (
+        <div style={{ marginLeft: 8, paddingLeft: 3, borderLeft: `1px solid ${C.border}` }}>
+          {visibleSessions.map((session) => (
             <SessionRow
-              key={s.session_id}
-              session={s}
-              selected={selectedSessionId === s.session_id}
+              key={session.session_id}
+              session={session}
+              selected={selectedSessionId === session.session_id}
               onSelect={onSelectSession}
             />
           ))}
@@ -194,6 +309,7 @@ function SessionRow({
   return (
     <PlainButton
       onClick={() => onSelect(session.session_id)}
+      title={session.title}
       style={{
         width: "100%",
         textAlign: "left",
@@ -201,47 +317,20 @@ function SessionRow({
         color: selected ? C.text : C.textMuted,
         border: "none",
         borderRadius: 4,
-        padding: "3px 6px",
+        padding: "4px 6px",
         cursor: "pointer",
-        fontSize: 11,
         display: "flex",
-        gap: 6,
-        alignItems: "center",
-        lineHeight: 1.3,
+        flexDirection: "column",
+        gap: 1,
         minWidth: 0,
       }}
     >
-      <span style={ellipsisFlex}>{session.title}</span>
-      <span style={{ color: C.textFaint, fontSize: 10 }}>{session.node_count}</span>
-    </PlainButton>
-  );
-}
-
-function ScopeChip({
-  active,
-  onClick,
-  children,
-}: {
-  active: boolean;
-  onClick: () => void;
-  children: React.ReactNode;
-}) {
-  return (
-    <PlainButton
-      onClick={onClick}
-      style={{
-        background: active ? C.accent : "transparent",
-        color: active ? C.text : C.textFaint,
-        border: `1px solid ${active ? C.borderStrong : C.border}`,
-        borderRadius: 10,
-        padding: "1px 8px",
-        fontSize: 10,
-        textTransform: "uppercase",
-        letterSpacing: 0.4,
-        cursor: "pointer",
-      }}
-    >
-      {children}
+      <span style={{ ...ellipsisFlex, width: "100%", fontSize: 11 }}>{session.title}</span>
+      <span style={{ width: "100%", display: "flex", gap: 5, color: C.textFaint, fontSize: 9 }}>
+        {session.thread_source === "tui_side_chat" && <span>side</span>}
+        {session.last_ts != null && <span>{relTime(session.last_ts)}</span>}
+        <span style={{ marginLeft: "auto" }}>{session.node_count} nodes</span>
+      </span>
     </PlainButton>
   );
 }
@@ -251,6 +340,14 @@ const ellipsisFlex: React.CSSProperties = {
   textOverflow: "ellipsis",
   whiteSpace: "nowrap",
   flex: 1,
+  minWidth: 0,
+};
+
+const scrollList: React.CSSProperties = {
+  overflowY: "auto",
+  overflowX: "hidden",
+  flex: 1,
+  paddingRight: 4,
   minWidth: 0,
 };
 

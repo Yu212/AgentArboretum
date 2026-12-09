@@ -1,13 +1,17 @@
 import ReactMarkdown from "react-markdown";
+import rehypeKatex from "rehype-katex";
 import remarkGfm from "remark-gfm";
+import remarkMath from "remark-math";
 import { C, MONO } from "../../theme";
 
 /// Markdown renderer styled to match the panel theme. Used for user /
 /// assistant / compact-summary text blocks; falls back to `<PreBlock>` when
 /// the global toggle is off.
-export function MarkdownBlock({ text }: { text: string }) {
+export function MarkdownBlock({ text, renderTex }: { text: string; renderTex: boolean }) {
+  const source = renderTex ? normalizeTexDelimiters(text) : text;
   return (
     <div
+      className="math-render"
       style={{
         fontSize: 13,
         lineHeight: 1.55,
@@ -15,11 +19,67 @@ export function MarkdownBlock({ text }: { text: string }) {
         wordBreak: "break-word",
       }}
     >
-      <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>
-        {text}
+      <ReactMarkdown
+        remarkPlugins={renderTex ? [remarkGfm, remarkMath] : [remarkGfm]}
+        rehypePlugins={renderTex ? [rehypeKatex] : []}
+        components={components}
+      >
+        {source}
       </ReactMarkdown>
     </div>
   );
+}
+
+/// remark-math understands dollar delimiters. Agent responses also commonly
+/// use LaTeX's backslash-parenthesis / backslash-bracket forms, so translate
+/// those outside fenced and inline code before handing the text to Markdown.
+function normalizeTexDelimiters(text: string): string {
+  let fence: { char: string; length: number } | null = null;
+  return text
+    .split("\n")
+    .map((line) => {
+      const marker = line.match(/^ {0,3}(`{3,}|~{3,})/);
+      if (marker) {
+        const run = marker[1];
+        if (!fence) fence = { char: run[0], length: run.length };
+        else if (run[0] === fence.char && run.length >= fence.length) fence = null;
+        return line;
+      }
+      if (fence) return line;
+      return normalizeInlineTexDelimiters(line);
+    })
+    .join("\n");
+}
+
+function normalizeInlineTexDelimiters(line: string): string {
+  let out = "";
+  let codeTicks = 0;
+  for (let i = 0; i < line.length; ) {
+    if (line[i] === "`") {
+      let end = i + 1;
+      while (line[end] === "`") end += 1;
+      const run = end - i;
+      if (codeTicks === 0) codeTicks = run;
+      else if (codeTicks === run) codeTicks = 0;
+      out += line.slice(i, end);
+      i = end;
+      continue;
+    }
+    const next = line[i + 1];
+    if (
+      codeTicks === 0 &&
+      line[i] === "\\" &&
+      line[i - 1] !== "\\" &&
+      (next === "(" || next === ")" || next === "[" || next === "]")
+    ) {
+      out += next === "[" || next === "]" ? "$$" : "$";
+      i += 2;
+      continue;
+    }
+    out += line[i];
+    i += 1;
+  }
+  return out;
 }
 
 export function PreBlock({ text, mono }: { text: string; mono?: boolean }) {

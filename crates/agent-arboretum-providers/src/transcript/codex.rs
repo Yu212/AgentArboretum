@@ -5,7 +5,7 @@ use super::{
     CompactBeforeMessage, CompactionDetail, SegmentLine, TranscriptEvent, COMPACT_MSG_CAP,
     TOOL_OUTPUT_CAP,
 };
-use crate::common::{truncate, ts_ms};
+use crate::common::{is_synthetic_user_context, truncate, ts_ms};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
@@ -38,14 +38,14 @@ struct MsgText {
 }
 
 #[derive(Deserialize)]
-struct ContentItem<'a> {
-    #[serde(default, borrow)]
-    text: Option<&'a str>,
+struct ContentItem {
+    #[serde(default)]
+    text: Option<String>,
 }
 
-/// Codex user message shape used solely to extract `input_image` items.
-/// `event_msg.user_message` is canonical for the *text* prompt, but only the
-/// `response_item.message` records carry the actual base64 image payload.
+/// Codex message shape. Newer logs keep user/assistant text only in these
+/// response items; older logs also emit event_msg mirrors. Images have always
+/// lived only here.
 #[derive(Deserialize)]
 struct CodexUserContent<'a> {
     #[serde(default, borrow)]
@@ -57,6 +57,8 @@ struct CodexUserItem<'a> {
     ty: Option<&'a str>,
     #[serde(default, borrow)]
     image_url: Option<&'a str>,
+    #[serde(default)]
+    text: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -78,9 +80,9 @@ struct FunctionCallOutput {
 }
 
 #[derive(Deserialize)]
-struct ReasoningPayload<'a> {
-    #[serde(default, borrow)]
-    summary: Vec<ContentItem<'a>>,
+struct ReasoningPayload {
+    #[serde(default)]
+    summary: Vec<ContentItem>,
 }
 
 #[derive(Deserialize)]
@@ -95,6 +97,16 @@ struct ExecCommandEndPayload {
     stdout: Option<String>,
     #[serde(default)]
     stderr: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SubAgentActivityPayload {
+    #[serde(default)]
+    agent_thread_id: Option<String>,
+    #[serde(default)]
+    agent_path: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
 }
 
 /// Codex serializes duration as either {secs, nanos} or as bare seconds (f64).
@@ -129,13 +141,13 @@ struct CompactedPayload<'a> {
 }
 
 #[derive(Deserialize)]
-struct ReplayMessage<'a> {
-    #[serde(rename = "type", default, borrow)]
-    ty: Option<&'a str>,
-    #[serde(default, borrow)]
-    role: Option<&'a str>,
-    #[serde(default, borrow)]
-    content: Vec<ContentItem<'a>>,
+struct ReplayMessage {
+    #[serde(rename = "type", default)]
+    ty: Option<String>,
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    content: Vec<ContentItem>,
 }
 
 pub(super) fn events(lines: &[SegmentLine]) -> Vec<TranscriptEvent> {
@@ -181,23 +193,23 @@ pub(super) fn compaction(lines: &[SegmentLine]) -> CompactionDetail {
         };
         let mut before = Vec::new();
         for raw in p.replacement_history {
-            let Ok(msg) = serde_json::from_str::<ReplayMessage<'_>>(raw.get()) else {
+            let Ok(msg) = serde_json::from_str::<ReplayMessage>(raw.get()) else {
                 continue;
             };
-            if msg.ty != Some("message") {
+            if msg.ty.as_deref() != Some("message") {
                 continue;
             }
             let text: String = msg
                 .content
                 .iter()
-                .filter_map(|c| c.text.map(str::to_string))
+                .filter_map(|c| c.text.clone())
                 .collect::<Vec<_>>()
                 .join("\n");
             if text.is_empty() {
                 continue;
             }
             before.push(CompactBeforeMessage {
-                role: msg.role.unwrap_or("?").to_string(),
+                role: msg.role.unwrap_or_else(|| "?".to_string()),
                 text: truncate(&text, COMPACT_MSG_CAP),
             });
         }
@@ -215,38 +227,48 @@ fn on_response_item(payload: &RawValue, ts: i64, offset: u64, out: &mut Vec<Tran
     };
     match head.ty.unwrap_or("") {
         "message" => {
-            // Text comes from event_msg.user_message / event_msg.agent_message
-            // — those are canonical and produce cleaner records. Here we *only*
-            // scan user messages for image content (input_image), which
-            // event_msg doesn't carry.
-            if head.role != Some("user") {
-                return;
-            }
             let Ok(msg) = serde_json::from_str::<CodexUserContent<'_>>(payload.get()) else {
                 return;
             };
-            for item in &msg.content {
-                if item.ty != Some("input_image") {
-                    continue;
+            let text = msg
+                .content
+                .iter()
+                .filter_map(|item| item.text.as_deref())
+                .collect::<Vec<_>>()
+                .join("\n");
+            match head.role {
+                Some("user") => {
+                    if !text.is_empty() && !is_synthetic_user_context(&text) {
+                        push_text_event(out, "user", ts, text, offset);
+                    }
+                    for item in &msg.content {
+                        if item.ty != Some("input_image") {
+                            continue;
+                        }
+                        if let Some(url) = item.image_url {
+                            out.push(TranscriptEvent {
+                                kind: "image".into(),
+                                ts_ms: ts,
+                                text: Some("(image)".into()),
+                                image_data_url: Some(url.to_string()),
+                                raw_offset: offset,
+                                ..Default::default()
+                            });
+                        }
+                    }
                 }
-                if let Some(url) = item.image_url {
-                    out.push(TranscriptEvent {
-                        kind: "image".into(),
-                        ts_ms: ts,
-                        text: Some("(image)".into()),
-                        image_data_url: Some(url.to_string()),
-                        raw_offset: offset,
-                        ..Default::default()
-                    });
+                Some("assistant") if !text.is_empty() => {
+                    push_text_event(out, "assistant", ts, text, offset);
                 }
+                _ => {}
             }
         }
         "reasoning" => {
-            if let Ok(r) = serde_json::from_str::<ReasoningPayload<'_>>(payload.get()) {
+            if let Ok(r) = serde_json::from_str::<ReasoningPayload>(payload.get()) {
                 let text = r
                     .summary
                     .iter()
-                    .filter_map(|c| c.text.map(str::to_string))
+                    .filter_map(|c| c.text.clone())
                     .collect::<Vec<_>>()
                     .join("\n");
                 out.push(TranscriptEvent {
@@ -314,25 +336,17 @@ fn on_event_msg(payload: &RawValue, ts: i64, offset: u64, out: &mut Vec<Transcri
             let msg = serde_json::from_str::<MsgText>(payload.get())
                 .ok()
                 .and_then(|m| m.message);
-            out.push(TranscriptEvent {
-                kind: "user".into(),
-                ts_ms: ts,
-                text: msg,
-                raw_offset: offset,
-                ..Default::default()
-            });
+            if let Some(msg) = msg {
+                push_text_event(out, "user", ts, msg, offset);
+            }
         }
         "agent_message" => {
             let msg = serde_json::from_str::<MsgText>(payload.get())
                 .ok()
                 .and_then(|m| m.message);
-            out.push(TranscriptEvent {
-                kind: "assistant".into(),
-                ts_ms: ts,
-                text: msg,
-                raw_offset: offset,
-                ..Default::default()
-            });
+            if let Some(msg) = msg {
+                push_text_event(out, "assistant", ts, msg, offset);
+            }
         }
         "exec_command_end" => {
             if let Ok(p) = serde_json::from_str::<ExecCommandEndPayload>(payload.get()) {
@@ -362,8 +376,47 @@ fn on_event_msg(payload: &RawValue, ts: i64, offset: u64, out: &mut Vec<Transcri
                 });
             }
         }
+        "sub_agent_activity" => {
+            if let Ok(p) = serde_json::from_str::<SubAgentActivityPayload>(payload.get()) {
+                let kind = p.kind.unwrap_or_else(|| "activity".into());
+                let path = p.agent_path.clone().unwrap_or_else(|| "agent".into());
+                out.push(TranscriptEvent {
+                    kind: "agent_activity".into(),
+                    ts_ms: ts,
+                    text: Some(format!("{kind}: {path}")),
+                    agent_thread_id: p.agent_thread_id,
+                    agent_path: p.agent_path,
+                    agent_activity_kind: Some(kind),
+                    raw_offset: offset,
+                    ..Default::default()
+                });
+            }
+        }
         _ => {}
     }
+}
+
+fn push_text_event(out: &mut Vec<TranscriptEvent>, kind: &str, ts: i64, text: String, offset: u64) {
+    // Codex versions before the response-only log format write the same
+    // message twice: once as response_item and once as event_msg. The pair is
+    // adjacent in transcript space and has the same timestamp (allowing a
+    // small serialization skew), so coalesce it without hiding legitimate
+    // repeated messages later in the turn.
+    let duplicate = out.last().is_some_and(|last| {
+        last.kind == kind
+            && last.text.as_deref() == Some(text.as_str())
+            && (last.ts_ms == 0 || ts == 0 || (last.ts_ms - ts).abs() <= 1_000)
+    });
+    if duplicate {
+        return;
+    }
+    out.push(TranscriptEvent {
+        kind: kind.into(),
+        ts_ms: ts,
+        text: Some(text),
+        raw_offset: offset,
+        ..Default::default()
+    });
 }
 
 fn parse_function_output(raw: Option<&str>) -> (Option<String>, Option<i64>) {
@@ -385,4 +438,49 @@ fn parse_function_output(raw: Option<&str>) -> (Option<String>, Option<i64>) {
         return (out_text, exit);
     }
     (Some(truncate(raw, TOOL_OUTPUT_CAP)), None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn lines(rows: &[serde_json::Value]) -> Vec<SegmentLine> {
+        rows.iter()
+            .enumerate()
+            .map(|(i, row)| SegmentLine {
+                offset: i as u64,
+                bytes: row.to_string().into_bytes(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn reads_new_response_only_messages_and_skips_context() {
+        let input = lines(&[
+            json!({"timestamp":"2026-08-30T00:00:00Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>generated</environment_context>"}]}}),
+            json!({"timestamp":"2026-08-30T00:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"multi-line\nquestion"}]}}),
+            json!({"timestamp":"2026-08-30T00:00:02Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer"}]}}),
+        ]);
+        let out = events(&input);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].kind, "user");
+        assert_eq!(out[0].text.as_deref(), Some("multi-line\nquestion"));
+        assert_eq!(out[1].kind, "assistant");
+        assert_eq!(out[1].text.as_deref(), Some("answer"));
+    }
+
+    #[test]
+    fn coalesces_old_dual_message_records() {
+        let input = lines(&[
+            json!({"timestamp":"2026-08-12T00:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"question"}]}}),
+            json!({"timestamp":"2026-08-12T00:00:01Z","type":"event_msg","payload":{"type":"user_message","message":"question"}}),
+            json!({"timestamp":"2026-08-12T00:00:02Z","type":"event_msg","payload":{"type":"agent_message","message":"answer"}}),
+            json!({"timestamp":"2026-08-12T00:00:02Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer"}]}}),
+        ]);
+        let out = events(&input);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].text.as_deref(), Some("question"));
+        assert_eq!(out[1].text.as_deref(), Some("answer"));
+    }
 }

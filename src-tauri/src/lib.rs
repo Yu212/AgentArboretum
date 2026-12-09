@@ -45,6 +45,7 @@ pub fn run() {
                     failed = result.failed,
                     pending = result.pending_resolved,
                     forks = result.codex_forks_resolved,
+                    agy_forks = result.agy_forks_resolved,
                     "initial scan complete"
                 );
                 let _ = setup_handle.emit("index:done", ());
@@ -78,9 +79,11 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::list_providers,
             commands::list_trees,
+            commands::list_directories,
             commands::get_tree_view,
             commands::get_session_view,
             commands::get_node,
+            commands::get_node_agents,
             commands::get_raw_segment,
             commands::get_compaction,
             commands::get_rollback,
@@ -103,37 +106,43 @@ fn spawn_watcher_pump(
         let mut pending_claude_edges = Vec::new();
         while let Some(event) = rx.recv().await {
             match event {
-                WatcherEvent::Changed(path) => match agent_arboretum_indexer::index_file(&store, &path).await {
-                    Ok((IndexFileOutcome::Updated { session_id, .. }, more_pending)) => {
-                        pending_claude_edges.extend(more_pending);
-                        if !pending_claude_edges.is_empty() {
-                            let _ = agent_arboretum_indexer::resolve_pending_edges(
-                                &store,
-                                &pending_claude_edges,
-                            )
-                            .await;
-                            pending_claude_edges.clear();
-                        }
-                        let _ = agent_arboretum_indexer::resolve_codex_forks(&store).await;
-                        let _ = agent_arboretum_indexer::infer_forks_from_parent_uuid(&store).await;
+                WatcherEvent::Changed(path) => {
+                    match agent_arboretum_indexer::index_file(&store, &path).await {
+                        Ok((IndexFileOutcome::Updated { session_id, .. }, more_pending)) => {
+                            pending_claude_edges.extend(more_pending);
+                            if !pending_claude_edges.is_empty() {
+                                let _ = agent_arboretum_indexer::resolve_pending_edges(
+                                    &store,
+                                    &pending_claude_edges,
+                                )
+                                .await;
+                                pending_claude_edges.clear();
+                            }
+                            let _ = agent_arboretum_indexer::resolve_codex_forks(&store).await;
+                            let _ = agent_arboretum_indexer::resolve_agy_forks(&store).await;
+                            let _ =
+                                agent_arboretum_indexer::infer_forks_from_parent_uuid(&store).await;
 
-                        // Hot-reload the in-memory fuzzy index. ~100ms at 10k
-                        // turns — fine for human-paced writes.
-                        if let Ok(new) = agent_arboretum_core::Searcher::load(&store).await {
-                            *searcher.write().await = new;
-                        }
+                            // Hot-reload the in-memory fuzzy index. ~100ms at 10k
+                            // turns — fine for human-paced writes.
+                            if let Ok(new) = agent_arboretum_core::Searcher::load(&store).await {
+                                *searcher.write().await = new;
+                            }
 
-                        let _ = app.emit(
-                            "watcher:node-added",
-                            serde_json::json!({
-                                "session_id": session_id,
-                                "path": path.display().to_string(),
-                            }),
-                        );
+                            let _ = app.emit(
+                                "watcher:node-added",
+                                serde_json::json!({
+                                    "session_id": session_id,
+                                    "path": path.display().to_string(),
+                                }),
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            tracing::warn!(?e, path = %path.display(), "watcher reindex failed")
+                        }
                     }
-                    Ok(_) => {}
-                    Err(e) => tracing::warn!(?e, path = %path.display(), "watcher reindex failed"),
-                },
+                }
                 WatcherEvent::Removed(path) => {
                     let key = path.to_string_lossy().into_owned();
                     if let Err(e) = store.forget_file(&key).await {
@@ -155,7 +164,11 @@ fn default_roots() -> Vec<PathBuf> {
         None => return Vec::new(),
     };
     let mut out = Vec::new();
-    for sub in [".codex/sessions", ".claude/projects"] {
+    for sub in [
+        ".codex/sessions",
+        ".claude/projects",
+        ".gemini/antigravity-cli",
+    ] {
         let p = home.join(sub);
         if p.exists() {
             out.push(p);

@@ -123,7 +123,11 @@ impl Searcher {
         // the same affordance fzf TUIs use for "don't fuzzy this, find the
         // literal string". Without it, single-token queries fan out via fuzzy
         // subsequence matching.
-        if let Some(rest) = query.strip_prefix('\'').map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(rest) = query
+            .strip_prefix('\'')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let atom = Atom::new(
                 rest,
                 CaseMatching::Smart,

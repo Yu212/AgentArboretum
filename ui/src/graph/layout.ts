@@ -88,6 +88,7 @@ export async function layout(
     ],
   };
   const laid = await elk.layout(graph as any);
+  const sessionByNode = new Map(view.nodes.map((node) => [node.id, node.session_id]));
   const nodes: GraphRFNode[] = (laid.children ?? [])
     .filter((c) => !virtualIds.has(c.id))
     .map((c) => {
@@ -109,17 +110,26 @@ export async function layout(
         draggable: false,
       };
     });
-  const edges: RFEdge[] = view.edges.map((e, i) => ({
-    id: `e${i}`,
-    source: e.from,
-    target: e.to,
-    type: "smoothstep",
-    style: edgeStyle(e.kind),
-    markerEnd: { type: MarkerType.ArrowClosed, color: edgeColor(e.kind) },
-    label: e.kind === "sequential" ? undefined : e.kind.replace("_", " "),
-    labelStyle: { fill: "#aab0c0", fontSize: 10 },
-    labelBgStyle: { fill: C.bg },
-  }));
+  const edges: RFEdge[] = view.edges.map((e, i) => {
+    const sameSession = sessionByNode.get(e.from) === sessionByNode.get(e.to);
+    const label =
+      e.kind === "sequential"
+        ? undefined
+        : e.kind === "fork" && sameSession
+          ? "rewind"
+          : e.kind.replace("_", " ");
+    return {
+      id: `e${i}`,
+      source: e.from,
+      target: e.to,
+      type: "smoothstep",
+      style: edgeStyle(e.kind),
+      markerEnd: { type: MarkerType.ArrowClosed, color: edgeColor(e.kind) },
+      label,
+      labelStyle: { fill: "#aab0c0", fontSize: 10 },
+      labelBgStyle: { fill: C.bg },
+    };
+  });
   return { nodes, edges };
 }
 

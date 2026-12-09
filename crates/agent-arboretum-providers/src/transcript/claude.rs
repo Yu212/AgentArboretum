@@ -1,9 +1,7 @@
 //! Claude-side transcript / compaction reader. Walks `message.content` arrays
 //! and pairs `tool_result` user lines with the `toolUseResult` sidecar that
 //! carries stdout/stderr/exit/interrupted.
-use super::{
-    CompactionDetail, SegmentLine, TranscriptEvent, TOOL_OUTPUT_CAP,
-};
+use super::{CompactionDetail, SegmentLine, TranscriptEvent, TOOL_OUTPUT_CAP};
 use crate::common::{truncate, ts_ms};
 use serde::Deserialize;
 use serde_json::value::RawValue;

@@ -6,9 +6,10 @@ use agent_arboretum_providers::{
     build_tool_trace, read_byte_range, read_compaction, read_transcript, CompactBeforeMessage,
     ToolEvent, TranscriptEvent,
 };
+use globset::{GlobBuilder, GlobMatcher};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use tauri::State;
 
@@ -35,16 +36,16 @@ pub struct ProviderStatus {
 }
 
 #[tauri::command]
-pub async fn list_providers(
-    state: State<'_, AppState>,
-) -> Result<Vec<ProviderStatus>, String> {
+pub async fn list_providers(state: State<'_, AppState>) -> Result<Vec<ProviderStatus>, String> {
     let sessions = state.store.list_sessions().await.map_err(to_err)?;
     let mut codex = 0i64;
     let mut claude = 0i64;
-    for s in &sessions {
+    let mut agy = 0i64;
+    for s in sessions.iter().filter(|s| s.thread_source != "subagent") {
         match s.provider.as_str() {
             "codex" => codex += 1,
             "claude" => claude += 1,
+            "agy" => agy += 1,
             _ => {}
         }
     }
@@ -56,6 +57,11 @@ pub async fn list_providers(
     let claude_mtime = state
         .store
         .provider_last_mtime(Provider::Claude)
+        .await
+        .map_err(to_err)?;
+    let agy_mtime = state
+        .store
+        .provider_last_mtime(Provider::Agy)
         .await
         .map_err(to_err)?;
     Ok(vec![
@@ -72,6 +78,13 @@ pub async fn list_providers(
             session_count: claude,
             last_log_mtime: claude_mtime,
             cleanup_period_days: read_claude_cleanup_period_days(),
+        },
+        ProviderStatus {
+            provider: "agy".into(),
+            log_root: "~/.gemini/antigravity-cli/conversations".into(),
+            session_count: agy,
+            last_log_mtime: agy_mtime,
+            cleanup_period_days: None,
         },
     ])
 }
@@ -94,12 +107,22 @@ pub struct TreeFilter {
     pub provider: Option<String>,
     pub since_ts: Option<i64>,
     pub until_ts: Option<i64>,
-    pub cwd_prefix: Option<String>,
+    pub cwd_pattern: Option<String>,
 }
 
 impl TreeFilter {
-    /// A tree matches if any of its sessions matches.
-    fn matches_session(&self, r: &SessionRow) -> bool {
+    fn matches_session(&self, r: &SessionRow, cwd: Option<&CwdPattern>) -> bool {
+        if !self.matches_session_without_cwd(r) {
+            return false;
+        }
+        cwd.is_none_or(|pattern| {
+            r.cwd
+                .as_deref()
+                .is_some_and(|session_cwd| pattern.matches(session_cwd))
+        })
+    }
+
+    fn matches_session_without_cwd(&self, r: &SessionRow) -> bool {
         if let Some(p) = &self.provider {
             if r.provider != *p {
                 return false;
@@ -115,12 +138,62 @@ impl TreeFilter {
                 return false;
             }
         }
-        if let Some(prefix) = &self.cwd_prefix {
-            if !r.cwd.as_deref().unwrap_or("").starts_with(prefix) {
-                return false;
-            }
-        }
         true
+    }
+}
+
+/// A deliberately small, directory-oriented glob language. Literal paths and
+/// glob matches both denote a directory scope: once an ancestor matches, all
+/// of its descendants match too. Relative patterns can start at any depth;
+/// absolute patterns stay anchored at the filesystem root.
+#[derive(Debug)]
+enum CwdPattern {
+    Literal { path: PathBuf, anchored: bool },
+    Glob(GlobMatcher),
+}
+
+impl CwdPattern {
+    fn compile(raw: Option<&str>) -> Result<Option<Self>, String> {
+        let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        if raw.chars().any(|c| matches!(c, '[' | ']' | '{' | '}')) {
+            return Err("directory filter supports only * , ** and ? wildcards".into());
+        }
+
+        let anchored = Path::new(raw).is_absolute();
+        if !raw.contains('*') && !raw.contains('?') {
+            return Ok(Some(Self::Literal {
+                path: PathBuf::from(raw),
+                anchored,
+            }));
+        }
+
+        let pattern = if anchored {
+            raw.to_string()
+        } else {
+            format!("**/{raw}")
+        };
+        let glob = GlobBuilder::new(&pattern)
+            .literal_separator(true)
+            .case_insensitive(cfg!(windows))
+            .build()
+            .map_err(|e| format!("invalid directory filter: {e}"))?;
+        Ok(Some(Self::Glob(glob.compile_matcher())))
+    }
+
+    fn matches(&self, cwd: &str) -> bool {
+        let cwd = Path::new(cwd);
+        match self {
+            Self::Literal { path, anchored } => {
+                if *anchored {
+                    cwd.starts_with(path)
+                } else {
+                    cwd.ancestors().any(|ancestor| ancestor.ends_with(path))
+                }
+            }
+            Self::Glob(matcher) => cwd.ancestors().any(|ancestor| matcher.is_match(ancestor)),
+        }
     }
 }
 
@@ -135,6 +208,7 @@ pub struct SessionSummary {
     pub node_count: i64,
     pub first_ts: Option<i64>,
     pub last_ts: Option<i64>,
+    pub thread_source: String,
     /// The session this one was forked from (if any). Always points to
     /// another session within the same tree.
     pub forked_from_session: Option<String>,
@@ -147,7 +221,10 @@ pub struct TreeSummary {
     pub title: String,
     pub provider: String,
     pub latest_activity_ts: Option<i64>,
+    pub primary_cwd: Option<String>,
     pub session_count: i64,
+    pub main_session_count: i64,
+    pub side_session_count: i64,
     pub node_count: i64,
     /// Sessions in this tree, root first, then descendants.
     pub sessions: Vec<SessionSummary>,
@@ -158,7 +235,15 @@ pub async fn list_trees(
     state: State<'_, AppState>,
     filter: TreeFilter,
 ) -> Result<Vec<TreeSummary>, String> {
-    let rows = state.store.list_sessions().await.map_err(to_err)?;
+    let cwd_pattern = CwdPattern::compile(filter.cwd_pattern.as_deref())?;
+    let rows: Vec<SessionRow> = state
+        .store
+        .list_sessions()
+        .await
+        .map_err(to_err)?
+        .into_iter()
+        .filter(|s| s.thread_source != "subagent")
+        .collect();
     let by_id = session_index(&rows);
 
     // Group sessions by their tree_id (the effective root each one rolls up
@@ -174,7 +259,12 @@ pub async fn list_trees(
         .filter_map(|(tree_id, mut group)| {
             // Skip the entire tree if no session in it matches the filter —
             // matching one session is enough to include the whole tree.
-            if !group.iter().any(|s| filter.matches_session(s)) {
+            let matching_session_ids: HashSet<String> = group
+                .iter()
+                .filter(|s| filter.matches_session(s, cwd_pattern.as_ref()))
+                .map(|s| s.session_id.clone())
+                .collect();
+            if matching_session_ids.is_empty() {
                 return None;
             }
             // Root first, then breadth-first by parent chain to keep parents
@@ -193,6 +283,35 @@ pub async fn list_trees(
                 .unwrap_or_else(|| group[0].clone());
             let latest = group.iter().filter_map(|s| s.last_ts).max();
             let node_count = group.iter().map(|s| s.node_count).sum();
+            let primary_cwd = if cwd_pattern.is_some() {
+                group
+                    .iter()
+                    .filter(|s| matching_session_ids.contains(s.session_id.as_str()))
+                    .filter_map(|s| {
+                        s.cwd
+                            .clone()
+                            .map(|cwd| (s.last_ts.or(s.first_ts).unwrap_or(0), cwd))
+                    })
+                    .max_by_key(|(activity, _)| *activity)
+                    .map(|(_, cwd)| cwd)
+            } else {
+                root.cwd.clone().or_else(|| {
+                    group
+                        .iter()
+                        .filter_map(|s| {
+                            s.cwd
+                                .clone()
+                                .map(|cwd| (s.last_ts.or(s.first_ts).unwrap_or(0), cwd))
+                        })
+                        .max_by_key(|(activity, _)| *activity)
+                        .map(|(_, cwd)| cwd)
+                })
+            };
+            let side_session_count = group
+                .iter()
+                .filter(|s| s.thread_source == "tui_side_chat")
+                .count() as i64;
+            let main_session_count = group.len() as i64 - side_session_count;
             let sessions: Vec<SessionSummary> = group
                 .into_iter()
                 .map(|s| SessionSummary {
@@ -208,6 +327,7 @@ pub async fn list_trees(
                     node_count: s.node_count,
                     first_ts: s.first_ts,
                     last_ts: s.last_ts,
+                    thread_source: s.thread_source,
                     forked_from_session: s.forked_from_session,
                 })
                 .collect();
@@ -216,7 +336,10 @@ pub async fn list_trees(
                 title: root.display_title(),
                 provider: root.provider,
                 latest_activity_ts: latest,
+                primary_cwd,
                 session_count: sessions.len() as i64,
+                main_session_count,
+                side_session_count,
                 node_count,
                 sessions,
             })
@@ -224,6 +347,69 @@ pub async fn list_trees(
         .collect();
     trees.sort_by(|a, b| b.latest_activity_ts.cmp(&a.latest_activity_ts));
     Ok(trees)
+}
+
+#[derive(Debug, Serialize)]
+pub struct DirectorySummary {
+    pub path: String,
+    pub session_count: i64,
+    pub tree_count: i64,
+    pub latest_activity_ts: Option<i64>,
+}
+
+/// Compact cwd facets for the directory filter's autocomplete. The active
+/// cwd pattern is intentionally ignored so users can replace it without first
+/// clearing the field; provider and time filters still apply.
+#[tauri::command]
+pub async fn list_directories(
+    state: State<'_, AppState>,
+    filter: TreeFilter,
+) -> Result<Vec<DirectorySummary>, String> {
+    #[derive(Default)]
+    struct Acc {
+        sessions: i64,
+        trees: HashSet<String>,
+        latest: Option<i64>,
+    }
+
+    let rows: Vec<SessionRow> = state
+        .store
+        .list_sessions()
+        .await
+        .map_err(to_err)?
+        .into_iter()
+        .filter(|s| s.thread_source != "subagent")
+        .collect();
+    let by_id = session_index(&rows);
+    let mut by_cwd: HashMap<String, Acc> = HashMap::new();
+    for row in rows
+        .iter()
+        .filter(|row| filter.matches_session_without_cwd(row))
+    {
+        let Some(cwd) = row.cwd.as_ref() else {
+            continue;
+        };
+        let acc = by_cwd.entry(cwd.clone()).or_default();
+        acc.sessions += 1;
+        acc.trees.insert(tree_id_for(&by_id, &row.session_id));
+        let activity = row.last_ts.or(row.first_ts);
+        acc.latest = acc.latest.max(activity);
+    }
+    let mut directories: Vec<DirectorySummary> = by_cwd
+        .into_iter()
+        .map(|(path, acc)| DirectorySummary {
+            path,
+            session_count: acc.sessions,
+            tree_count: acc.trees.len() as i64,
+            latest_activity_ts: acc.latest,
+        })
+        .collect();
+    directories.sort_by(|a, b| {
+        b.latest_activity_ts
+            .cmp(&a.latest_activity_ts)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    Ok(directories)
 }
 
 // ============================================================================
@@ -260,6 +446,7 @@ pub struct EdgeView {
 pub struct TreeSession {
     pub session_id: String,
     pub provider: String,
+    pub thread_source: String,
     pub title: String,
     pub cwd: Option<String>,
     pub file_path: String,
@@ -283,7 +470,14 @@ pub async fn get_tree_view(
     state: State<'_, AppState>,
     tree_id: String,
 ) -> Result<TreeView, String> {
-    let sessions = state.store.list_sessions().await.map_err(to_err)?;
+    let sessions: Vec<SessionRow> = state
+        .store
+        .list_sessions()
+        .await
+        .map_err(to_err)?
+        .into_iter()
+        .filter(|s| s.thread_source != "subagent")
+        .collect();
     let root = require_session(&sessions, &tree_id)
         .map_err(|_| format!("tree not found: {tree_id}"))?
         .clone();
@@ -294,6 +488,7 @@ pub async fn get_tree_view(
         .map(|s| TreeSession {
             session_id: s.session_id.clone(),
             provider: s.provider.clone(),
+            thread_source: s.thread_source.clone(),
             cwd: s.cwd.clone(),
             file_path: s.file_path.clone(),
             forked_from_session: s.forked_from_session.clone(),
@@ -331,6 +526,7 @@ pub struct SessionView {
     pub session_id: String,
     pub tree_id: String,
     pub provider: String,
+    pub thread_source: String,
     pub title: String,
     pub cwd: Option<String>,
     pub file_path: String,
@@ -367,12 +563,20 @@ pub async fn get_session_view(
         .into_iter()
         .map(|(from, to, kind)| EdgeView { from, to, kind })
         .collect();
-    let title = row.display_title();
+    let title = if row.thread_source == "subagent" {
+        row.agent_task
+            .clone()
+            .or_else(|| row.agent_path.clone())
+            .unwrap_or_else(|| "agent session".into())
+    } else {
+        row.display_title()
+    };
     Ok(SessionView {
         session_id: row.session_id,
         tree_id,
         title,
         provider: row.provider,
+        thread_source: row.thread_source,
         cwd: row.cwd,
         file_path: row.file_path,
         node_count: row.node_count,
@@ -434,7 +638,9 @@ fn tree_session_ids(sessions: &[SessionRow], tree_id: &str) -> Vec<String> {
         }
         family.push(id.clone());
         for s in sessions {
-            if s.forked_from_session.as_deref() == Some(id.as_str()) {
+            if s.thread_source != "subagent"
+                && s.forked_from_session.as_deref() == Some(id.as_str())
+            {
                 stack.push(s.session_id.clone());
             }
         }
@@ -445,7 +651,10 @@ fn tree_session_ids(sessions: &[SessionRow], tree_id: &str) -> Vec<String> {
 /// Build a quick index from session_id → SessionRow. Used by callers that
 /// need to walk the forked_from_session chain repeatedly.
 fn session_index(sessions: &[SessionRow]) -> HashMap<&str, &SessionRow> {
-    sessions.iter().map(|s| (s.session_id.as_str(), s)).collect()
+    sessions
+        .iter()
+        .map(|s| (s.session_id.as_str(), s))
+        .collect()
 }
 
 /// Climb `forked_from_session` until we hit a session whose parent isn't
@@ -506,21 +715,56 @@ pub struct NodeDetail {
 }
 
 #[tauri::command]
-pub async fn get_node(
-    state: State<'_, AppState>,
-    node_id: String,
-) -> Result<NodeDetail, String> {
+pub async fn get_node(state: State<'_, AppState>, node_id: String) -> Result<NodeDetail, String> {
     let loc = require_node_loc(&state.store, &node_id).await?;
     let provider = parse_provider(&loc.provider)?;
     let file_path = loc.file_path.clone();
     let byte_start = loc.byte_start;
     let byte_end = loc.byte_end;
-    let events: Vec<TranscriptEvent> = tokio::task::spawn_blocking(move || {
+    let mut events: Vec<TranscriptEvent> = tokio::task::spawn_blocking(move || {
         read_transcript(Path::new(&file_path), provider, byte_start, byte_end)
     })
     .await
     .map_err(to_err)?
     .map_err(to_err)?;
+    // Codex records starts/interactions in the parent turn, while completion
+    // lives in the child rollout. Add a compact synthetic completion event so
+    // the transcript still tells the whole chronological story; full output
+    // remains in the Agents tab.
+    let activities = state
+        .store
+        .agent_activities_for_node(&node_id)
+        .await
+        .map_err(to_err)?;
+    if !activities.is_empty() {
+        let session_rows = state.store.list_sessions().await.map_err(to_err)?;
+        let direct_ids: HashSet<&str> = activities
+            .iter()
+            .map(|a| a.agent_session_id.as_str())
+            .collect();
+        for s in session_rows
+            .iter()
+            .filter(|s| direct_ids.contains(s.session_id.as_str()))
+        {
+            let Some(status) = s.task_status.as_deref() else {
+                continue;
+            };
+            if status != "completed" && status != "aborted" {
+                continue;
+            }
+            let path = s.agent_path.clone().unwrap_or_else(|| "agent".into());
+            events.push(TranscriptEvent {
+                kind: "agent_activity".into(),
+                ts_ms: s.last_ts.unwrap_or(0),
+                text: Some(format!("{status}: {path}")),
+                agent_thread_id: Some(s.session_id.clone()),
+                agent_path: s.agent_path.clone(),
+                agent_activity_kind: Some(status.into()),
+                ..Default::default()
+            });
+        }
+        events.sort_by_key(|e| e.ts_ms);
+    }
     let tools = build_tool_trace(&events);
     Ok(NodeDetail {
         id: node_id,
@@ -537,6 +781,172 @@ pub async fn get_node(
         byte_end,
         events,
         tools,
+    })
+}
+
+// ============================================================================
+// Collaboration agents attached to a conversation node
+// ============================================================================
+
+#[derive(Debug, Default, Serialize)]
+pub struct AgentUsageSummary {
+    pub input: u64,
+    pub cached: u64,
+    pub output: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AgentSummary {
+    /// The Codex thread id used by `codex resume`.
+    pub session_id: String,
+    pub parent_session_id: Option<String>,
+    pub direct: bool,
+    pub agent_path: Option<String>,
+    pub nickname: Option<String>,
+    pub depth: Option<i64>,
+    pub status: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub cwd: Option<String>,
+    pub task: Option<String>,
+    pub result: Option<String>,
+    pub started_at: Option<i64>,
+    pub ended_at: Option<i64>,
+    pub duration_ms: Option<i64>,
+    pub time_to_first_token_ms: Option<i64>,
+    pub node_count: i64,
+    pub live_node_id: Option<String>,
+    pub tool_count: u64,
+    pub usage: AgentUsageSummary,
+}
+
+#[derive(Debug, Serialize)]
+pub struct NodeAgents {
+    pub node_id: String,
+    pub agents: Vec<AgentSummary>,
+}
+
+#[tauri::command]
+pub async fn get_node_agents(
+    state: State<'_, AppState>,
+    node_id: String,
+) -> Result<NodeAgents, String> {
+    // Validate first so a stale/synthetic node id produces the same friendly
+    // error as every other node command.
+    require_node_loc(&state.store, &node_id).await?;
+    let activities = state
+        .store
+        .agent_activities_for_node(&node_id)
+        .await
+        .map_err(to_err)?;
+    let direct_ids: HashSet<String> = activities
+        .iter()
+        .map(|a| a.agent_session_id.clone())
+        .collect();
+    if direct_ids.is_empty() {
+        return Ok(NodeAgents {
+            node_id,
+            agents: Vec::new(),
+        });
+    }
+
+    let sessions = state.store.list_sessions().await.map_err(to_err)?;
+    let mut included = direct_ids.clone();
+    loop {
+        let mut changed = false;
+        for s in &sessions {
+            if s.thread_source == "subagent"
+                && s.parent_thread_id
+                    .as_ref()
+                    .is_some_and(|p| included.contains(p))
+                && included.insert(s.session_id.clone())
+            {
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let interrupted_direct: HashSet<&str> = activities
+        .iter()
+        .filter(|a| a.kind == "interrupted")
+        .map(|a| a.agent_session_id.as_str())
+        .collect();
+    let direct_started: HashMap<&str, i64> = activities
+        .iter()
+        .filter(|a| a.kind == "started")
+        .map(|a| (a.agent_session_id.as_str(), a.occurred_at))
+        .collect();
+
+    let mut out = Vec::new();
+    for s in sessions.iter().filter(|s| included.contains(&s.session_id)) {
+        let nodes = state
+            .store
+            .session_nodes(&s.session_id)
+            .await
+            .map_err(to_err)?;
+        let mut usage = AgentUsageSummary::default();
+        let mut tool_count = 0u64;
+        for n in &nodes {
+            tool_count += parse_tool_summary(n.tool_summary_json.as_deref())
+                .into_iter()
+                .map(|(_, count)| u64::from(count))
+                .sum::<u64>();
+            if let Some(u) = n
+                .token_usage_json
+                .as_deref()
+                .and_then(|j| serde_json::from_str::<TokenUsage>(j).ok())
+            {
+                usage.input += u64::from(u.input);
+                usage.cached += u64::from(u.cached);
+                usage.output += u64::from(u.output);
+            }
+        }
+        let status = if interrupted_direct.contains(s.session_id.as_str()) {
+            "interrupted".to_string()
+        } else {
+            s.task_status.clone().unwrap_or_else(|| "unknown".into())
+        };
+        out.push(AgentSummary {
+            session_id: s.session_id.clone(),
+            parent_session_id: s.parent_thread_id.clone(),
+            direct: direct_ids.contains(&s.session_id),
+            agent_path: s.agent_path.clone(),
+            nickname: s.agent_nickname.clone(),
+            depth: s.agent_depth,
+            status,
+            model: s.model.clone(),
+            effort: s.effort.clone(),
+            cwd: s.cwd.clone(),
+            // Only the message delivered at the child activation boundary is
+            // the delegated task. A child rollout may contain copied parent
+            // history, so session first/last user prompts are not valid
+            // fallbacks here.
+            task: s.agent_task.clone(),
+            result: s.last_agent_message.clone(),
+            started_at: direct_started
+                .get(s.session_id.as_str())
+                .copied()
+                .or(s.first_ts),
+            ended_at: s.last_ts,
+            duration_ms: s.task_duration_ms,
+            time_to_first_token_ms: s.time_to_first_token_ms,
+            node_count: s.node_count,
+            live_node_id: nodes.iter().find(|n| n.is_live).map(|n| n.id.clone()),
+            tool_count,
+            usage,
+        });
+    }
+    out.sort_by(|a, b| {
+        a.started_at
+            .cmp(&b.started_at)
+            .then_with(|| a.agent_path.cmp(&b.agent_path))
+    });
+    Ok(NodeAgents {
+        node_id,
+        agents: out,
     })
 }
 
@@ -691,7 +1101,11 @@ pub async fn spawn_session(
             let result = crate::fork::fork_at_node(&state.store, nid)
                 .await
                 .map_err(to_err)?;
-            (SpawnKind::Resume, result.new_session_id.clone(), Some(result.new_session_id))
+            (
+                SpawnKind::Resume,
+                result.new_session_id.clone(),
+                Some(result.new_session_id),
+            )
         }
         _ => (kind, session_id, None),
     };
@@ -711,6 +1125,9 @@ pub async fn spawn_session(
                 "claude --resume {} --fork-session",
                 sh_quote(&effective_session)
             )
+        }
+        ("agy", SpawnKind::Resume) => {
+            format!("agy --conversation {}", sh_quote(&effective_session))
         }
         _ => return Err(format!("unsupported provider/kind: {provider} / {kind:?}")),
     };
@@ -774,7 +1191,9 @@ pub async fn get_handoff(
         "session" => {
             let sessions = state.store.list_sessions().await.map_err(to_err)?;
             let s = require_session(&sessions, &target_id)?.clone();
-            let size = std::fs::metadata(&s.file_path).map(|m| m.len()).unwrap_or(0);
+            let size = std::fs::metadata(&s.file_path)
+                .map(|m| m.len())
+                .unwrap_or(0);
             Ok(build_handoff(
                 s.provider,
                 s.file_path,
@@ -799,6 +1218,7 @@ fn build_handoff(
     let parser_hint = match source_provider.as_str() {
         "codex" => CODEX_PARSER_HINT,
         "claude" => CLAUDE_PARSER_HINT,
+        "agy" => AGY_PARSER_HINT,
         _ => "",
     };
     let session_line = session_id
@@ -848,6 +1268,13 @@ is the summary.\n\
 - `forkedFrom: {sessionId, messageUuid}` on a user message marks a fork point.\n\n\
 Skim line by line, group by user (non-tool_result) → next user, and you have one turn.";
 
+const AGY_PARSER_HINT: &str = "\
+Antigravity CLI stores each conversation in SQLite, with searchable text in the adjacent \
+`conversation_summaries.db` database. The source path points at the per-conversation database, \
+and this handoff's range is an exclusive step-index range rather than a byte range. \
+Use `conversations_fts.user_body` / `agent_body` plus their `*_step_byte_offsets` columns \
+for the conversation id (the source filename without `.db`) to reconstruct messages.";
+
 // ============================================================================
 // Search
 // ============================================================================
@@ -858,9 +1285,26 @@ pub async fn search(
     query: String,
     limit: Option<u32>,
     session_scope: Option<Vec<String>>,
+    cwd_pattern: Option<String>,
 ) -> Result<Vec<SearchHit>, String> {
+    let mut scope: Option<HashSet<String>> = session_scope.map(|v| v.into_iter().collect());
+    if let Some(pattern) = CwdPattern::compile(cwd_pattern.as_deref())? {
+        let path_scope: HashSet<String> = state
+            .store
+            .list_sessions()
+            .await
+            .map_err(to_err)?
+            .into_iter()
+            .filter(|s| s.thread_source != "subagent")
+            .filter(|s| s.cwd.as_deref().is_some_and(|cwd| pattern.matches(cwd)))
+            .map(|s| s.session_id)
+            .collect();
+        scope = Some(match scope {
+            Some(existing) => existing.intersection(&path_scope).cloned().collect(),
+            None => path_scope,
+        });
+    }
     let g = state.searcher.read().await;
-    let scope: Option<HashSet<String>> = session_scope.map(|v| v.into_iter().collect());
     Ok(g.search(&query, limit.unwrap_or(50) as usize, scope.as_ref()))
 }
 
@@ -870,15 +1314,26 @@ pub async fn get_raw_segment(
     node_id: String,
 ) -> Result<String, String> {
     let loc = require_node_loc(&state.store, &node_id).await?;
+    if loc.provider == "agy" {
+        let provider = Provider::Agy;
+        let path = loc.file_path.clone();
+        let start = loc.byte_start;
+        let end = loc.byte_end;
+        let events = tokio::task::spawn_blocking(move || {
+            read_transcript(Path::new(&path), provider, start, end)
+        })
+        .await
+        .map_err(to_err)?
+        .map_err(to_err)?;
+        return serde_json::to_string_pretty(&events).map_err(to_err);
+    }
     let path = loc.file_path.clone();
     let start = loc.byte_start;
     let end = loc.byte_end;
-    let bytes = tokio::task::spawn_blocking(move || {
-        read_byte_range(Path::new(&path), start, end)
-    })
-    .await
-    .map_err(to_err)?
-    .map_err(to_err)?;
+    let bytes = tokio::task::spawn_blocking(move || read_byte_range(Path::new(&path), start, end))
+        .await
+        .map_err(to_err)?
+        .map_err(to_err)?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
@@ -888,4 +1343,37 @@ fn parse_provider(s: &str) -> Result<Provider, String> {
 
 fn to_err<E: std::fmt::Display>(e: E) -> String {
     e.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CwdPattern;
+
+    fn pattern(raw: &str) -> CwdPattern {
+        CwdPattern::compile(Some(raw)).unwrap().unwrap()
+    }
+
+    #[test]
+    fn literal_directory_includes_descendants_but_not_sibling_prefixes() {
+        let p = pattern("/work/project");
+        assert!(p.matches("/work/project"));
+        assert!(p.matches("/work/project/src/bin"));
+        assert!(!p.matches("/work/project-old"));
+    }
+
+    #[test]
+    fn absolute_glob_matches_a_directory_scope() {
+        let p = pattern("/**/a/*/b");
+        assert!(p.matches("/home/user/a/one/b"));
+        assert!(p.matches("/home/user/a/one/b/src"));
+        assert!(!p.matches("/home/user/a/one/c"));
+    }
+
+    #[test]
+    fn relative_patterns_can_start_at_any_depth() {
+        let p = pattern("research/**/common_modulus_?");
+        assert!(p.matches("/home/user/projects/research/math/common_modulus_4"));
+        assert!(p.matches("/home/user/projects/research/math/common_modulus_4/tmp"));
+        assert!(!p.matches("/home/user/projects/archive/common_modulus_4"));
+    }
 }

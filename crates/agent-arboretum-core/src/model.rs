@@ -7,6 +7,7 @@ use std::fmt;
 pub enum Provider {
     Codex,
     Claude,
+    Agy,
 }
 
 impl Provider {
@@ -14,6 +15,7 @@ impl Provider {
         match self {
             Provider::Codex => "codex",
             Provider::Claude => "claude",
+            Provider::Agy => "agy",
         }
     }
 
@@ -21,6 +23,7 @@ impl Provider {
         match s {
             "codex" => Some(Provider::Codex),
             "claude" => Some(Provider::Claude),
+            "agy" => Some(Provider::Agy),
             _ => None,
         }
     }
@@ -168,6 +171,34 @@ pub struct Edge {
     pub metadata: serde_json::Value,
 }
 
+/// One physical Codex rollout file inside a logical session. Recent Codex
+/// versions create a new file on every resume/rewind while retaining the
+/// logical session id. `history_base_*` identifies the exact history prefix
+/// used to start this segment.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CodexSegment {
+    pub segment_id: String,
+    pub session_id: String,
+    pub file_path: String,
+    pub created_at: i64,
+    pub start_ordinal: Option<u64>,
+    pub end_ordinal: Option<u64>,
+    pub history_base_segment_id: Option<String>,
+    pub history_base_end_ordinal: Option<u64>,
+    pub forked_from_ordinal: Option<u64>,
+}
+
+/// Maps a merged graph node back to the ordinal range it occupied in its
+/// source rollout segment. The cross-session resolver uses this to attach a
+/// resumed/forked session at the precise history point.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CodexNodeOrigin {
+    pub node_id: NodeId,
+    pub segment_id: String,
+    pub ordinal_start: Option<u64>,
+    pub ordinal_end: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionMeta {
     pub session_id: String,
@@ -179,4 +210,39 @@ pub struct SessionMeta {
     pub last_prompt: Option<String>,
     pub first_ts: Option<i64>,
     pub last_ts: Option<i64>,
+    /// `user` for ordinary CLI sessions, `subagent` for collaboration
+    /// threads. Older providers/logs leave this unset and are treated as
+    /// user sessions.
+    pub thread_source: Option<String>,
+    pub parent_thread_id: Option<String>,
+    pub agent_path: Option<String>,
+    pub agent_nickname: Option<String>,
+    pub agent_depth: Option<u32>,
+    /// Task text sent by the parent at the subagent activation boundary.
+    /// Older Codex logs may retain this only as encrypted content, in which
+    /// case it is intentionally left unset rather than borrowing a parent
+    /// user prompt from the copied history.
+    pub agent_task: Option<String>,
+    /// Latest model / reasoning effort observed in turn_context.
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    /// Latest task lifecycle state for collaboration sessions.
+    pub task_status: Option<String>,
+    pub task_duration_ms: Option<i64>,
+    pub time_to_first_token_ms: Option<i64>,
+    pub last_agent_message: Option<String>,
+}
+
+/// A collaboration lifecycle event emitted in a parent Codex turn. These
+/// rows let the UI attach subagent sessions to the turn that spawned them
+/// without turning the conversation graph itself into an agent graph.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentActivity {
+    pub event_id: String,
+    pub parent_session_id: String,
+    pub parent_node_id: NodeId,
+    pub agent_session_id: String,
+    pub agent_path: Option<String>,
+    pub kind: String,
+    pub occurred_at: i64,
 }

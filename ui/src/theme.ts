@@ -21,6 +21,7 @@ export const C = {
 
   codex: "#4a6cb8",
   claude: "#4a8a7a",
+  agy: "#a46f3f",
 
   user: { fg: "#9ad1ff", bg: "#10202f", border: "#26405a" },
   assistant: { fg: "#bde0c4", bg: "#10231a", border: "#264035" },
@@ -28,6 +29,7 @@ export const C = {
   image: { fg: "#a3d4e0", bg: "#10222a", border: "#264036" },
   compact: { fg: "#c4a45a", bg: "#2a1f0e", border: "#564026" },
   tool: { fg: "#e6c45a", bg: "#26200f", border: "#403a1a" },
+  agent: { fg: "#7ab7d2", bg: "#10232b", border: "#285064" },
   side: { fg: "#a45ac4", bg: "#2b1c3a", border: "#3a2b58" },
   rollback: { fg: "#c45a5a", bg: "#3a1c1c", border: "#56262a" },
 
@@ -37,5 +39,7 @@ export const C = {
 export const MONO = "ui-monospace, monospace";
 
 export function providerColor(p: string): string {
-  return p === "codex" ? C.codex : C.claude;
+  if (p === "codex") return C.codex;
+  if (p === "claude") return C.claude;
+  return C.agy;
 }

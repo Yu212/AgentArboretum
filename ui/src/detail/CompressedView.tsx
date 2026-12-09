@@ -73,6 +73,7 @@ export function CompressedView({ nodeIds }: { nodeIds: string[] }) {
     });
 
   const [renderMarkdown, setRenderMarkdown] = useState(true);
+  const [renderTex, setRenderTex] = useState(true);
 
   // Refs per section so the index strip can scroll-to-section.
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -120,6 +121,8 @@ export function CompressedView({ nodeIds }: { nodeIds: string[] }) {
         toggle={toggle}
         renderMarkdown={renderMarkdown}
         setRenderMarkdown={setRenderMarkdown}
+        renderTex={renderTex}
+        setRenderTex={setRenderTex}
       />
       <SectionIndex details={details} onJump={jumpToSection} activeId={activeId} />
       <div
@@ -147,7 +150,12 @@ export function CompressedView({ nodeIds }: { nodeIds: string[] }) {
                 }
               />
               {filtered.map((m: MergedEvent) => (
-                <EventBlock key={m.id} merged={m} renderMarkdown={renderMarkdown} />
+                <EventBlock
+                  key={m.id}
+                  merged={m}
+                  renderMarkdown={renderMarkdown}
+                  renderTex={renderTex}
+                />
               ))}
             </Fragment>
           );

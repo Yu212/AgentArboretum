@@ -8,12 +8,16 @@ export function FilterBar({
   toggle,
   renderMarkdown,
   setRenderMarkdown,
+  renderTex,
+  setRenderTex,
 }: {
   counts: Map<MergedKey, number>;
   visible: Set<MergedKey>;
   toggle: (k: MergedKey) => void;
   renderMarkdown: boolean;
   setRenderMarkdown: (v: boolean) => void;
+  renderTex: boolean;
+  setRenderTex: (v: boolean) => void;
 }) {
   const fixed: MergedKey[] = [
     "user",
@@ -21,6 +25,7 @@ export function FilterBar({
     "reasoning",
     "thinking",
     "image",
+    "agent_activity",
     "compact_summary",
     "system",
     "other",
@@ -67,24 +72,52 @@ export function FilterBar({
           </PlainButton>
         );
       })}
-      <span style={{ flex: 1 }} />
-      <PlainButton
-        onClick={() => setRenderMarkdown(!renderMarkdown)}
-        title={renderMarkdown ? "render as raw text" : "render as markdown"}
-        style={{
-          background: renderMarkdown ? C.accent : "transparent",
-          color: renderMarkdown ? C.text : C.textFaint,
-          border: `1px solid ${renderMarkdown ? C.borderStrong : C.border}`,
-          borderRadius: 10,
-          padding: "1px 8px",
-          fontSize: 10,
-          textTransform: "uppercase",
-          letterSpacing: 0.4,
-          cursor: "pointer",
-        }}
-      >
-        md {renderMarkdown ? "on" : "off"}
-      </PlainButton>
+      <div style={{ marginLeft: "auto", display: "flex", gap: 4 }}>
+        <RenderToggle
+          label="md"
+          on={renderMarkdown}
+          onClick={() => setRenderMarkdown(!renderMarkdown)}
+          title={renderMarkdown ? "render as raw text" : "render as markdown"}
+        />
+        <RenderToggle
+          label="tex"
+          on={renderTex}
+          onClick={() => setRenderTex(!renderTex)}
+          title={renderTex ? "show TeX source" : "render TeX formulas"}
+        />
+      </div>
     </div>
+  );
+}
+
+function RenderToggle({
+  label,
+  on,
+  onClick,
+  title,
+}: {
+  label: string;
+  on: boolean;
+  onClick: () => void;
+  title: string;
+}) {
+  return (
+    <PlainButton
+      onClick={onClick}
+      title={title}
+      style={{
+        background: on ? C.accent : "transparent",
+        color: on ? C.text : C.textFaint,
+        border: `1px solid ${on ? C.borderStrong : C.border}`,
+        borderRadius: 10,
+        padding: "1px 8px",
+        fontSize: 10,
+        textTransform: "uppercase",
+        letterSpacing: 0.4,
+        cursor: "pointer",
+      }}
+    >
+      {label} {on ? "on" : "off"}
+    </PlainButton>
   );
 }
