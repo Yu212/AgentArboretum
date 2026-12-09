@@ -149,6 +149,7 @@ function DirectorySection({
         title={group.path ?? "cwd was not recorded"}
         style={{
           width: "100%",
+          boxSizing: "border-box",
           minWidth: 0,
           display: "flex",
           alignItems: "center",
@@ -347,7 +348,8 @@ const scrollList: React.CSSProperties = {
   overflowY: "auto",
   overflowX: "hidden",
   flex: 1,
-  paddingRight: 4,
+  marginRight: -6,
+  paddingRight: 10,
   minWidth: 0,
 };
 
