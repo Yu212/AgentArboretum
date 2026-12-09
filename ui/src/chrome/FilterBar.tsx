@@ -13,7 +13,7 @@ export function FilterBar() {
   const daysWindow = useUi((s) => s.daysWindow);
   const cwdPattern = useUi((s) => s.cwdPattern);
   const grouping = useUi((s) => s.treeListGrouping);
-  const hideSide = useUi((s) => s.hideSide);
+  const hideSideSessions = useUi((s) => s.hideSideSessions);
   const searchQuery = useUi((s) => s.searchQuery);
   const searchScope = useUi((s) => s.searchScope);
   const selectedTreeId = useUi((s) => s.selectedTreeId);
@@ -22,7 +22,7 @@ export function FilterBar() {
   const setDays = useUi((s) => s.setDaysWindow);
   const setCwdPattern = useUi((s) => s.setCwdPattern);
   const setGrouping = useUi((s) => s.setTreeListGrouping);
-  const setHideSide = useUi((s) => s.setHideSide);
+  const setHideSideSessions = useUi((s) => s.setHideSideSessions);
   const setSearchQuery = useUi((s) => s.setSearchQuery);
   const setSearchScope = useUi((s) => s.setSearchScope);
   const [pathFocused, setPathFocused] = useState(false);
@@ -109,7 +109,15 @@ export function FilterBar() {
           </Chip>
         ))}
       </div>
-      <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
+      <div
+        style={{
+          display: "flex",
+          justifyContent: "space-between",
+          alignItems: "center",
+          flexWrap: "wrap",
+          gap: 4,
+        }}
+      >
         <div style={{ display: "flex", gap: 4, minWidth: 0 }}>
           <Chip active={grouping === "recent"} onClick={() => setGrouping("recent")}>
             recent
@@ -121,7 +129,15 @@ export function FilterBar() {
             directory
           </Chip>
         </div>
-        <div style={{ display: "flex", gap: 4, flexShrink: 0 }}>
+        <div style={{ display: "flex", gap: 4, flexShrink: 0, marginLeft: "auto" }}>
+          <Chip
+            active={hideSideSessions}
+            onClick={() => setHideSideSessions(!hideSideSessions)}
+            title="Hide side sessions from the left tree list"
+            style={{ flexShrink: 0, padding: "2px 6px", fontSize: 10 }}
+          >
+            hide side
+          </Chip>
           {DAYS_WINDOWS.map((d) => (
             <Chip
               key={d}
@@ -273,34 +289,24 @@ export function FilterBar() {
           <div style={{ color: C.error, fontSize: 10, marginTop: 3 }}>{patternError}</div>
         )}
       </div>
-      <div style={{ display: "flex", gap: 4, minWidth: 0 }}>
-        <input
-          value={searchQuery}
-          onChange={(event) => setSearchQuery(event.target.value)}
-          placeholder="fuzzy search…  ('foo for exact match)"
-          aria-label="Fuzzy search"
-          style={{
-            flex: 1,
-            minWidth: 0,
-            boxSizing: "border-box",
-            background: C.bgInput,
-            color: C.text,
-            border: `1px solid ${C.border}`,
-            borderRadius: 4,
-            padding: "4px 7px",
-            fontSize: 12,
-            outline: 0,
-          }}
-        />
-        <Chip
-          active={hideSide}
-          onClick={() => setHideSide(!hideSide)}
-          title="Hide side sessions and sidechain nodes"
-          style={{ flexShrink: 0, padding: "2px 6px", fontSize: 10 }}
-        >
-          hide side
-        </Chip>
-      </div>
+      <input
+        value={searchQuery}
+        onChange={(event) => setSearchQuery(event.target.value)}
+        placeholder="fuzzy search…  ('foo for exact match)"
+        aria-label="Fuzzy search"
+        style={{
+          width: "100%",
+          minWidth: 0,
+          boxSizing: "border-box",
+          background: C.bgInput,
+          color: C.text,
+          border: `1px solid ${C.border}`,
+          borderRadius: 4,
+          padding: "4px 7px",
+          fontSize: 12,
+          outline: 0,
+        }}
+      />
       {searchQuery.trim() && selectedTreeId && (
         <div style={{ display: "flex", gap: 4 }}>
           <SearchScopeChip active={searchScope === "all"} onClick={() => setSearchScope("all")}>

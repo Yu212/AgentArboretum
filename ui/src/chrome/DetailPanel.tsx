@@ -20,7 +20,6 @@ export function DetailPanel() {
   const selectedTreeId = useUi((s) => s.selectedTreeId);
   const selectedSessionId = useUi((s) => s.selectedSessionId);
   const selectedNodeId = useUi((s) => s.selectedNodeId);
-  const hideSide = useUi((s) => s.hideSide);
   const focusNode = useUi((s) => s.focusNode);
   const selectSession = useUi((s) => s.selectSession);
   const compressedChains = useUi((s) => s.compressedChains);
@@ -136,20 +135,7 @@ export function DetailPanel() {
 
   // ── tree selected (no session) ───────────────────────────────────
   if (!tree) return null;
-  const visibleTreeSessions = hideSide
-    ? tree.sessions.filter((session) => session.thread_source !== "tui_side_chat")
-    : tree.sessions;
-  const visibleSessionIds = new Set(visibleTreeSessions.map((session) => session.session_id));
-  const visibleTreeNodes = hideSide
-    ? tree.nodes.filter(
-        (node) => !node.is_sidechain && visibleSessionIds.has(node.session_id),
-      )
-    : tree.nodes;
-  const liveByTree = liveNodesForTree({
-    ...tree,
-    sessions: visibleTreeSessions,
-    nodes: visibleTreeNodes,
-  });
+  const liveByTree = liveNodesForTree(tree);
   const sideSessions = tree.sessions.filter((session) => session.thread_source === "tui_side_chat").length;
   const mainSessions = tree.sessions.length - sideSessions;
   return (
@@ -158,10 +144,10 @@ export function DetailPanel() {
       <div style={{ fontSize: 14, lineHeight: 1.4 }}>{tree.title}</div>
       <KV
         k="sessions"
-        v={`${mainSessions}${!hideSide && sideSessions > 0 ? ` + ${sideSessions} side` : ""}`}
+        v={`${mainSessions}${sideSessions > 0 ? ` + ${sideSessions} side` : ""}`}
       />
-      <KV k="nodes" v={String(visibleTreeNodes.length)} />
-      <TreeCwd sessions={visibleTreeSessions} />
+      <KV k="nodes" v={String(tree.nodes.length)} />
+      <TreeCwd sessions={tree.sessions} />
       <ResumePointLinks
         entries={liveByTree}
         onJump={(treeId, sid, nid) => focusNode(treeId, sid, nid)}

@@ -35,7 +35,6 @@ export function GraphCanvas({ treeId, sessionId }: Props) {
   const selectNode = useUi((s) => s.selectNode);
   const selectedNodeId = useUi((s) => s.selectedNodeId);
   const compressLinear = useUi((s) => s.compressLinear);
-  const hideSide = useUi((s) => s.hideSide);
   const setCompressLinear = useUi((s) => s.setCompressLinear);
   const setCompressedChains = useUi((s) => s.setCompressedChains);
   const centerRequestId = useUi((s) => s.centerRequestId);
@@ -84,35 +83,22 @@ export function GraphCanvas({ treeId, sessionId }: Props) {
         : edge,
     );
 
-    const visibleNodes = hideSide
-      ? annotatedNodes.filter((node) => !sideNodeIds.has(node.id))
-      : annotatedNodes;
-    const visibleIds = new Set(visibleNodes.map((node) => node.id));
-    const visibleEdges = hideSide
-      ? annotatedEdges.filter(
-          (edge) => visibleIds.has(edge.from) && visibleIds.has(edge.to),
-        )
-      : annotatedEdges;
-
     if ("sessions" in data) {
       return {
         ...data,
-        sessions: hideSide
-          ? data.sessions.filter((session) => !sideSessionIds.has(session.session_id))
-          : data.sessions,
-        nodes: visibleNodes,
-        edges: visibleEdges,
+        nodes: annotatedNodes,
+        edges: annotatedEdges,
       };
     }
-    return { ...data, nodes: visibleNodes, edges: visibleEdges };
-  }, [viewQ.data, hideSide]);
+    return { ...data, nodes: annotatedNodes, edges: annotatedEdges };
+  }, [viewQ.data]);
 
   // Re-layout only when the graph's *structure* changes (view switch, a
   // real node-count change, or compression toggle). Watcher refreshes that
   // don't change structure preserve the user's pan/zoom.
   const viewKey = sessionId ? `s:${sessionId}` : `t:${treeId}`;
   const structureKey = view
-    ? `${viewKey}:${view.nodes.length}:${view.edges.length}:${compressLinear ? 1 : 0}:${hideSide ? 1 : 0}`
+    ? `${viewKey}:${view.nodes.length}:${view.edges.length}:${compressLinear ? 1 : 0}`
     : "";
   const layoutP = useMemo(
     () =>
@@ -336,19 +322,25 @@ export function GraphCanvas({ treeId, sessionId }: Props) {
           top: 8,
           right: 8,
           zIndex: 10,
-          background: compressLinear ? C.accent : C.bgPanel,
-          color: compressLinear ? C.text : C.textDim,
-          border: `1px solid ${compressLinear ? C.borderStrong : C.border}`,
-          borderRadius: 4,
-          padding: "3px 8px",
-          fontSize: 10,
-          textTransform: "uppercase",
-          letterSpacing: 0.4,
-          cursor: "pointer",
+          ...graphToggleStyle(compressLinear),
         }}
       >
         compress {compressLinear ? "on" : "off"}
       </PlainButton>
     </div>
   );
+}
+
+function graphToggleStyle(active: boolean): React.CSSProperties {
+  return {
+    background: active ? C.accent : C.bgPanel,
+    color: active ? C.text : C.textDim,
+    border: `1px solid ${active ? C.borderStrong : C.border}`,
+    borderRadius: 4,
+    padding: "3px 8px",
+    fontSize: 10,
+    textTransform: "uppercase",
+    letterSpacing: 0.4,
+    cursor: "pointer",
+  };
 }

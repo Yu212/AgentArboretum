@@ -40,7 +40,7 @@ interface UiState {
   daysWindow: number; // 0 means "no time filter"
   cwdPattern: string;
   treeListGrouping: TreeListGrouping;
-  hideSide: boolean;
+  hideSideSessions: boolean;
   expandedTreeIds: string[];
 
   /// Three-level focus.
@@ -77,7 +77,7 @@ interface UiState {
   setDaysWindow: (d: number) => void;
   setCwdPattern: (pattern: string) => void;
   setTreeListGrouping: (grouping: TreeListGrouping) => void;
-  setHideSide: (hide: boolean) => void;
+  setHideSideSessions: (hide: boolean) => void;
   toggleTreeExpanded: (treeId: string) => void;
   setSearchQuery: (q: string) => void;
   setSearchScope: (s: SearchScope) => void;
@@ -100,7 +100,7 @@ export const useUi = create<UiState>((set, get) => ({
   daysWindow: 30,
   cwdPattern: initialListPrefs.cwdPattern,
   treeListGrouping: initialListPrefs.treeListGrouping,
-  hideSide: false,
+  hideSideSessions: false,
   expandedTreeIds: [],
 
   selectedTreeId: null,
@@ -124,7 +124,7 @@ export const useUi = create<UiState>((set, get) => ({
     saveListPrefs(get().cwdPattern, treeListGrouping);
     set({ treeListGrouping });
   },
-  setHideSide: (hideSide) => set({ hideSide }),
+  setHideSideSessions: (hideSideSessions) => set({ hideSideSessions }),
   toggleTreeExpanded: (treeId) =>
     set((state) => ({
       expandedTreeIds: state.expandedTreeIds.includes(treeId)

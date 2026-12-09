@@ -13,7 +13,7 @@ export function useTreeListNav(filter: TreeFilter) {
   const selectedNodeId = useUi((s) => s.selectedNodeId);
   const searchQuery = useUi((s) => s.searchQuery);
   const grouping = useUi((s) => s.treeListGrouping);
-  const hideSide = useUi((s) => s.hideSide);
+  const hideSideSessions = useUi((s) => s.hideSideSessions);
   const expandedTreeIds = useUi((s) => s.expandedTreeIds);
   const selectTree = useUi((s) => s.selectTree);
   const selectSession = useUi((s) => s.selectSession);
@@ -52,7 +52,7 @@ export function useTreeListNav(filter: TreeFilter) {
     }
     for (const t of visible) {
       out.push({ kind: "tree", treeId: t.tree_id });
-      const sessions = hideSide
+      const sessions = hideSideSessions
         ? t.sessions.filter((session) => session.thread_source !== "tui_side_chat")
         : t.sessions;
       if (sessions.length > 1 && expandedTreeIds.includes(t.tree_id)) {
@@ -62,7 +62,7 @@ export function useTreeListNav(filter: TreeFilter) {
       }
     }
     return out;
-  }, [treesQ.data, grouping, hideSide, expandedTreeIds]);
+  }, [treesQ.data, grouping, hideSideSessions, expandedTreeIds]);
 
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
@@ -72,7 +72,7 @@ export function useTreeListNav(filter: TreeFilter) {
       if (e.key === " " && !e.repeat) {
         if (!selectedTreeId) return;
         const tree = treesQ.data?.find((candidate) => candidate.tree_id === selectedTreeId);
-        const sessions = hideSide
+        const sessions = hideSideSessions
           ? tree?.sessions.filter((session) => session.thread_source !== "tui_side_chat")
           : tree?.sessions;
         if (!tree || !sessions || sessions.length <= 1) return;
@@ -83,7 +83,7 @@ export function useTreeListNav(filter: TreeFilter) {
       if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
         if (!selectedTreeId) return;
         const tree = treesQ.data?.find((candidate) => candidate.tree_id === selectedTreeId);
-        const sessions = hideSide
+        const sessions = hideSideSessions
           ? tree?.sessions.filter((session) => session.thread_source !== "tui_side_chat")
           : tree?.sessions;
         if (!tree || !sessions || sessions.length <= 1) return;
@@ -142,7 +142,7 @@ export function useTreeListNav(filter: TreeFilter) {
     selectedNodeId,
     searchQuery,
     treesQ.data,
-    hideSide,
+    hideSideSessions,
     expandedTreeIds,
     selectTree,
     selectSession,
