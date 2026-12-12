@@ -155,6 +155,10 @@ export function CompressedView({ nodeIds }: { nodeIds: string[] }) {
                   merged={m}
                   renderMarkdown={renderMarkdown}
                   renderTex={renderTex}
+                  visualizationContext={{
+                    sessionId: detail.session_id,
+                    nodeId: detail.id,
+                  }}
                 />
               ))}
             </Fragment>

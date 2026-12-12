@@ -223,6 +223,13 @@ export interface NodeDetail {
   tools: ToolEvent[];
 }
 
+export interface VisualizationDocument {
+  path: string;
+  fragment: string;
+  size_bytes: number;
+  modified_at_ms: number | null;
+}
+
 export interface CompactBeforeMessage {
   role: string;
   text: string;
@@ -290,6 +297,8 @@ export const api = {
   getSessionView: (sessionId: string) =>
     invoke<SessionView>("get_session_view", { sessionId }),
   getNode: (nodeId: string) => invoke<NodeDetail>("get_node", { nodeId }),
+  getVisualization: (path: string) =>
+    invoke<VisualizationDocument>("get_visualization", { path }),
   getNodeAgents: (nodeId: string) =>
     invoke<NodeAgents>("get_node_agents", { nodeId }),
   getRawSegment: (nodeId: string) =>

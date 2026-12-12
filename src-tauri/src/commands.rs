@@ -9,8 +9,10 @@ use agent_arboretum_providers::{
 use globset::{GlobBuilder, GlobMatcher};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::UNIX_EPOCH;
 use tauri::State;
 
 // ============================================================================
@@ -785,6 +787,119 @@ pub async fn get_node(state: State<'_, AppState>, node_id: String) -> Result<Nod
 }
 
 // ============================================================================
+// Inline visualizations
+// ============================================================================
+
+const MAX_VISUALIZATION_BYTES: u64 = 1_000_000;
+
+#[derive(Debug, Serialize)]
+pub struct VisualizationDocument {
+    pub path: String,
+    pub fragment: String,
+    pub size_bytes: u64,
+    pub modified_at_ms: Option<i64>,
+}
+
+/// Read an HTML fragment referenced by a `visualize` content marker.
+///
+/// Rendering happens in a script-only sandbox in the UI. Keeping file access
+/// here lets us reject links, unexpectedly large files, and full HTML
+/// documents before any untrusted markup reaches the webview.
+#[tauri::command]
+pub async fn get_visualization(path: String) -> Result<VisualizationDocument, String> {
+    tokio::task::spawn_blocking(move || load_visualization(Path::new(&path)))
+        .await
+        .map_err(to_err)?
+}
+
+fn load_visualization(path: &Path) -> Result<VisualizationDocument, String> {
+    if !path.is_absolute() {
+        return Err("visualization path must be absolute".into());
+    }
+    if !path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("html"))
+    {
+        return Err("visualization source must be an .html file".into());
+    }
+
+    let link_meta = std::fs::symlink_metadata(path)
+        .map_err(|error| format!("cannot read visualization metadata: {error}"))?;
+    if link_meta.file_type().is_symlink() || !link_meta.is_file() {
+        return Err("visualization source must be a regular, non-symlink file".into());
+    }
+
+    // Check the metadata on the opened handle as well. This narrows the race
+    // between the path check above and opening the file, and gives us the size
+    // of the object we will actually read.
+    let file =
+        std::fs::File::open(path).map_err(|error| format!("cannot open visualization: {error}"))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("cannot read visualization metadata: {error}"))?;
+    if !metadata.is_file() {
+        return Err("visualization source must be a regular file".into());
+    }
+    if metadata.len() > MAX_VISUALIZATION_BYTES {
+        return Err(format!(
+            "visualization exceeds the {} byte limit",
+            MAX_VISUALIZATION_BYTES
+        ));
+    }
+
+    // The bounded read protects against a file growing after the metadata
+    // check. Fragment files are UTF-8 by contract.
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_VISUALIZATION_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("cannot read visualization: {error}"))?;
+    if bytes.len() as u64 > MAX_VISUALIZATION_BYTES {
+        return Err(format!(
+            "visualization exceeds the {} byte limit",
+            MAX_VISUALIZATION_BYTES
+        ));
+    }
+    let fragment = String::from_utf8(bytes)
+        .map_err(|_| "visualization source must be valid UTF-8".to_string())?;
+    validate_visualization_fragment(&fragment)?;
+
+    let modified_at_ms = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_millis().min(i64::MAX as u128) as i64);
+    Ok(VisualizationDocument {
+        path: path.to_string_lossy().into_owned(),
+        fragment,
+        size_bytes: metadata.len(),
+        modified_at_ms,
+    })
+}
+
+fn validate_visualization_fragment(fragment: &str) -> Result<(), String> {
+    let lower = fragment.to_ascii_lowercase();
+    if lower.contains("<!doctype")
+        || ["html", "head", "body"]
+            .iter()
+            .any(|tag| contains_html_tag(&lower, tag))
+    {
+        return Err("visualization source must be an HTML fragment, not a document".into());
+    }
+    Ok(())
+}
+
+fn contains_html_tag(lower: &str, tag: &str) -> bool {
+    let marker = format!("<{tag}");
+    lower.match_indices(&marker).any(|(start, _)| {
+        lower[start + marker.len()..]
+            .chars()
+            .next()
+            .is_none_or(|next| next.is_ascii_whitespace() || next == '>' || next == '/')
+    })
+}
+
+// ============================================================================
 // Collaboration agents attached to a conversation node
 // ============================================================================
 
@@ -1347,7 +1462,8 @@ fn to_err<E: std::fmt::Display>(e: E) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::CwdPattern;
+    use super::{load_visualization, validate_visualization_fragment, CwdPattern};
+    use std::path::PathBuf;
 
     fn pattern(raw: &str) -> CwdPattern {
         CwdPattern::compile(Some(raw)).unwrap().unwrap()
@@ -1375,5 +1491,63 @@ mod tests {
         assert!(p.matches("/home/user/projects/research/math/common_modulus_4"));
         assert!(p.matches("/home/user/projects/research/math/common_modulus_4/tmp"));
         assert!(!p.matches("/home/user/projects/archive/common_modulus_4"));
+    }
+
+    fn visualization_fixture(name: &str, contents: &[u8]) -> (PathBuf, PathBuf) {
+        let directory = std::env::temp_dir().join(format!(
+            "agent-arboretum-visualization-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join(name);
+        std::fs::write(&path, contents).unwrap();
+        (directory, path)
+    }
+
+    #[test]
+    fn visualization_loader_accepts_a_bounded_html_fragment() {
+        let (directory, path) = visualization_fixture(
+            "chart.html",
+            b"<div id=\"chart\"><script>document.body.dataset.ready='1'</script></div>",
+        );
+        let document = load_visualization(&path).unwrap();
+        assert!(document.fragment.contains("id=\"chart\""));
+        assert_eq!(document.size_bytes, document.fragment.len() as u64);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn visualization_loader_rejects_non_html_and_invalid_utf8() {
+        let (directory, text_path) = visualization_fixture("chart.txt", b"<div></div>");
+        assert!(load_visualization(&text_path).is_err());
+        let html_path = directory.join("invalid.html");
+        std::fs::write(&html_path, [0xff, 0xfe]).unwrap();
+        assert!(load_visualization(&html_path).is_err());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn visualization_loader_rejects_documents_and_oversized_files() {
+        assert!(validate_visualization_fragment("<!doctype html><html></html>").is_err());
+        assert!(validate_visualization_fragment("<div>html fragment</div>").is_ok());
+        // Similar custom-element names must not be mistaken for document tags.
+        assert!(validate_visualization_fragment("<bodyguard-view></bodyguard-view>").is_ok());
+
+        let oversized = vec![b'x'; super::MAX_VISUALIZATION_BYTES as usize + 1];
+        let (directory, path) = visualization_fixture("large.html", &oversized);
+        assert!(load_visualization(&path).is_err());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn visualization_loader_rejects_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let (directory, target) = visualization_fixture("target.html", b"<div></div>");
+        let link = directory.join("linked.html");
+        symlink(target, &link).unwrap();
+        assert!(load_visualization(&link).is_err());
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }

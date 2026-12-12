@@ -71,6 +71,10 @@ export function TranscriptView({ detail }: { detail: NodeDetail }) {
             merged={m}
             renderMarkdown={renderMarkdown}
             renderTex={renderTex}
+            visualizationContext={{
+              sessionId: detail.session_id,
+              nodeId: detail.id,
+            }}
           />
         ))}
       </div>

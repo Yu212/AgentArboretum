@@ -1,7 +1,9 @@
 import { useMemo, useState } from "react";
 import { C, MONO } from "../../theme";
-import { MarkdownBlock, PreBlock } from "./MarkdownBlock";
+import { PreBlock } from "./MarkdownBlock";
+import { RichTranscriptText } from "./RichTranscriptText";
 import { ImageBits, ToolBits } from "./ToolBits";
+import type { VisualizationContext } from "./VisualizationBlock";
 import { DEFAULT_OPEN, keyMeta, type MergedEvent } from "./merge";
 import { collectRenderBits, headerSuffix } from "./render-bits";
 
@@ -12,10 +14,12 @@ export function EventBlock({
   merged,
   renderMarkdown,
   renderTex,
+  visualizationContext,
 }: {
   merged: MergedEvent;
   renderMarkdown: boolean;
   renderTex: boolean;
+  visualizationContext: VisualizationContext;
 }) {
   const meta = keyMeta(merged.key);
   const bits = useMemo(() => collectRenderBits(merged), [merged]);
@@ -106,12 +110,15 @@ export function EventBlock({
       </header>
       {open && hasContent && (
         <div style={{ padding: "2px 8px 6px 18px" }}>
-          {bits.markdownText &&
-            (renderMarkdown ? (
-              <MarkdownBlock text={bits.markdownText} renderTex={renderTex} />
-            ) : (
-              <PreBlock text={bits.markdownText} />
-            ))}
+          {bits.markdownText && (
+            <RichTranscriptText
+              text={bits.markdownText}
+              renderMarkdown={renderMarkdown}
+              renderTex={renderTex}
+              enableVisualizations={merged.family === "assistant"}
+              visualizationContext={visualizationContext}
+            />
+          )}
           {bits.bodyText && !bits.markdownText && (
             <PreBlock text={bits.bodyText} mono />
           )}

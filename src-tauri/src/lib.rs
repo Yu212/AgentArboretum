@@ -83,6 +83,7 @@ pub fn run() {
             commands::get_tree_view,
             commands::get_session_view,
             commands::get_node,
+            commands::get_visualization,
             commands::get_node_agents,
             commands::get_raw_segment,
             commands::get_compaction,
