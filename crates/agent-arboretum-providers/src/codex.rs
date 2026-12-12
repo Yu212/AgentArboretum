@@ -228,6 +228,20 @@ struct MessageWithText {
 }
 
 #[derive(Debug, Deserialize)]
+struct CompactedPayload {
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    retained_context: Option<RetainedContextPayload>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RetainedContextPayload {
+    #[serde(default)]
+    assistant_messages_incomplete: bool,
+}
+
+#[derive(Debug, Deserialize)]
 struct ResponseMessagePayload {
     #[serde(default)]
     content: Vec<ContentItem>,
@@ -868,11 +882,24 @@ impl TurnState {
     }
 
     fn on_compacted(&mut self, payload: &RawValue, ts: i64, line_start: u64, line_end: u64) {
+        let compacted = serde_json::from_str::<CompactedPayload>(payload.get()).ok();
+        let response_continues = compacted
+            .as_ref()
+            .and_then(|p| p.retained_context.as_ref())
+            .is_some_and(|ctx| ctx.assistant_messages_incomplete);
+        if response_continues && self.cur.is_some() {
+            // Codex can compact while an assistant response is still in
+            // progress. That is an implementation detail inside the current
+            // user turn, not a conversation boundary. Keeping the builder
+            // open gives the turn one contiguous byte range through the
+            // eventual final answer; the transcript reader will still expose
+            // the compacted record as an inline COMPACT marker.
+            self.touch_turn(ts, line_end);
+            return;
+        }
+
         self.flush_turn();
-        let summary: String = serde_json::from_str::<MessageWithText>(payload.get())
-            .ok()
-            .and_then(|m| m.message)
-            .unwrap_or_default();
+        let summary = compacted.and_then(|p| p.message).unwrap_or_default();
         let title = if summary.is_empty() {
             "compact".to_string()
         } else {
@@ -1582,6 +1609,77 @@ mod tests {
         assert!(out.nodes[0].searchable_text.contains("first answer"));
         assert_eq!(out.nodes[0].tool_summary.counts.get("exec"), Some(&1));
         assert!(!out.nodes[0].searchable_text.contains("environment_context"));
+    }
+
+    #[test]
+    fn keeps_mid_response_compaction_inside_the_same_turn() {
+        let path = write_rollout(
+            "mid-response-compaction",
+            &[
+                json!({"timestamp":"2026-12-12T13:00:00Z","ordinal":0,"type":"session_meta","payload":{"id":"session","cwd":"/work","thread_source":"user"}}),
+                json!({"timestamp":"2026-12-12T13:00:01Z","ordinal":1,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"plan it"}]}}),
+                json!({"timestamp":"2026-12-12T13:00:02Z","ordinal":2,"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"working"}]}}),
+                json!({"timestamp":"2026-12-12T13:00:03Z","ordinal":3,"type":"compacted","payload":{"message":"","replacement_history":[],"retained_context":{"assistant_messages_incomplete":true}}}),
+                json!({"timestamp":"2026-12-12T13:00:04Z","ordinal":4,"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"final answer"}]}}),
+                json!({"timestamp":"2026-12-12T13:00:05Z","ordinal":5,"type":"event_msg","payload":{"type":"task_complete"}}),
+                json!({"timestamp":"2026-12-12T13:01:00Z","ordinal":6,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"next question"}]}}),
+                json!({"timestamp":"2026-12-12T13:01:01Z","ordinal":7,"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"next answer"}]}}),
+            ],
+        );
+        let out = parse_codex_file(&path, 0).unwrap();
+
+        assert_eq!(out.nodes.len(), 2);
+        assert!(!out
+            .nodes
+            .iter()
+            .any(|node| matches!(node.kind, NodeKind::CompactBoundary)));
+        let first = &out.nodes[0];
+        assert_eq!(first.user_prompt.as_deref(), Some("plan it"));
+        assert!(first.searchable_text.contains("working"));
+        assert!(first.searchable_text.contains("final answer"));
+        let transcript = crate::transcript::read_transcript(
+            &path,
+            Provider::Codex,
+            first.byte_start,
+            first.byte_end,
+        )
+        .unwrap();
+        assert!(transcript.iter().any(|event| {
+            event.kind == "assistant" && event.text.as_deref() == Some("final answer")
+        }));
+        assert!(transcript
+            .iter()
+            .any(|event| event.kind == "compact_summary"));
+        assert_eq!(out.nodes[1].parent.as_ref(), Some(&first.id));
+
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn keeps_completed_compaction_as_a_graph_boundary() {
+        let path = write_rollout(
+            "completed-compaction",
+            &[
+                json!({"timestamp":"2026-12-12T13:00:00Z","ordinal":0,"type":"session_meta","payload":{"id":"session","cwd":"/work","thread_source":"user"}}),
+                json!({"timestamp":"2026-12-12T13:00:01Z","ordinal":1,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"first"}]}}),
+                json!({"timestamp":"2026-12-12T13:00:02Z","ordinal":2,"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}}),
+                json!({"timestamp":"2026-12-12T13:00:03Z","ordinal":3,"type":"event_msg","payload":{"type":"task_complete"}}),
+                json!({"timestamp":"2026-12-12T13:00:04Z","ordinal":4,"type":"compacted","payload":{"message":"summary","replacement_history":[],"retained_context":{"assistant_messages_incomplete":false}}}),
+                json!({"timestamp":"2026-12-12T13:01:00Z","ordinal":5,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"second"}]}}),
+                json!({"timestamp":"2026-12-12T13:01:01Z","ordinal":6,"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer"}]}}),
+            ],
+        );
+        let out = parse_codex_file(&path, 0).unwrap();
+        std::fs::remove_file(path).ok();
+
+        assert_eq!(out.nodes.len(), 3);
+        assert!(matches!(out.nodes[1].kind, NodeKind::CompactBoundary));
+        assert_eq!(out.nodes[2].parent.as_ref(), Some(&out.nodes[1].id));
+        assert!(out.edges.iter().any(|edge| {
+            edge.from == out.nodes[1].id
+                && edge.to == out.nodes[2].id
+                && matches!(edge.kind, EdgeKind::CompactContinuation)
+        }));
     }
 
     #[test]

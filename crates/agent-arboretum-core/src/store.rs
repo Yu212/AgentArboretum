@@ -8,9 +8,9 @@ use std::path::Path;
 use std::str::FromStr;
 
 // Increment whenever parser semantics require unchanged JSONL files to be
-// rebuilt. Version 8 resolves Antigravity parent checkpoints, removes copied
-// parent prefixes from child sessions, and connects the exact fork steps.
-const INDEX_FORMAT_VERSION: &str = "8";
+// rebuilt. Version 9 keeps mid-response Codex compactions inside their active
+// turn so the continuation and final answer remain in the same transcript.
+const INDEX_FORMAT_VERSION: &str = "9";
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS cache_metadata (

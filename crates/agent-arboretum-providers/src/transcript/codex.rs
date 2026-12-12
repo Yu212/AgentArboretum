@@ -138,6 +138,14 @@ struct CompactedPayload<'a> {
     message: Option<String>,
     #[serde(default, borrow)]
     replacement_history: Vec<&'a RawValue>,
+    #[serde(default)]
+    retained_context: Option<RetainedContextPayload>,
+}
+
+#[derive(Deserialize)]
+struct RetainedContextPayload {
+    #[serde(default)]
+    assistant_messages_incomplete: bool,
 }
 
 #[derive(Deserialize)]
@@ -162,9 +170,18 @@ pub(super) fn events(lines: &[SegmentLine]) -> Vec<TranscriptEvent> {
             "response_item" => on_response_item(payload, ts, line.offset, &mut out),
             "event_msg" => on_event_msg(payload, ts, line.offset, &mut out),
             "compacted" => {
-                let summary = serde_json::from_str::<MsgText>(payload.get())
-                    .ok()
-                    .and_then(|m| m.message);
+                let compacted = serde_json::from_str::<CompactedPayload<'_>>(payload.get()).ok();
+                let response_continues = compacted
+                    .as_ref()
+                    .and_then(|p| p.retained_context.as_ref())
+                    .is_some_and(|ctx| ctx.assistant_messages_incomplete);
+                let summary = compacted
+                    .and_then(|p| p.message)
+                    .filter(|message| !message.is_empty())
+                    .or_else(|| {
+                        response_continues
+                            .then(|| "context compacted; response continues".to_string())
+                    });
                 out.push(TranscriptEvent {
                     kind: "compact_summary".into(),
                     ts_ms: ts,
@@ -482,5 +499,25 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert_eq!(out[0].text.as_deref(), Some("question"));
         assert_eq!(out[1].text.as_deref(), Some("answer"));
+    }
+
+    #[test]
+    fn labels_mid_response_compaction_as_continuing() {
+        let input = lines(&[json!({
+            "timestamp":"2026-12-12T13:00:03Z",
+            "type":"compacted",
+            "payload":{
+                "message":"",
+                "replacement_history":[],
+                "retained_context":{"assistant_messages_incomplete":true}
+            }
+        })]);
+        let out = events(&input);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].kind, "compact_summary");
+        assert_eq!(
+            out[0].text.as_deref(),
+            Some("context compacted; response continues")
+        );
     }
 }
