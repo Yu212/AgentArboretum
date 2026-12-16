@@ -9,6 +9,7 @@ import { useUi } from "../state/store";
 import { C, MONO, providerColor } from "../theme";
 import { compactPath } from "../utils/pathFilter";
 import { relTime } from "../utils/time";
+import { owningMainSessionId, sideDescendantIds } from "../utils/sessionGrouping";
 
 interface Props {
   filter: TreeFilter;
@@ -25,7 +26,7 @@ export function TreeList({ filter }: Props) {
   const selectedTreeId = useUi((s) => s.selectedTreeId);
   const selectedSessionId = useUi((s) => s.selectedSessionId);
   const grouping = useUi((s) => s.treeListGrouping);
-  const hideSideSessions = useUi((s) => s.hideSideSessions);
+  const groupSideSessions = useUi((s) => s.groupSideSessions);
   const expandedTreeIds = useUi((s) => s.expandedTreeIds);
   const selectTree = useUi((s) => s.selectTree);
   const selectSession = useUi((s) => s.selectSession);
@@ -66,12 +67,14 @@ export function TreeList({ filter }: Props) {
   }, [treesQ.data, selectedTreeId, selectTree]);
 
   useEffect(() => {
-    if (!hideSideSessions || !selectedSessionId || !treesQ.data) return;
-    const selected = treesQ.data
-      .flatMap((tree) => tree.sessions)
-      .find((session) => session.session_id === selectedSessionId);
-    if (selected?.thread_source === "tui_side_chat") selectSession(null);
-  }, [hideSideSessions, selectedSessionId, treesQ.data, selectSession]);
+    if (!groupSideSessions || !selectedSessionId || !treesQ.data) return;
+    const tree = treesQ.data.find((candidate) =>
+      candidate.sessions.some((session) => session.session_id === selectedSessionId),
+    );
+    if (!tree) return;
+    const owner = owningMainSessionId(tree.sessions, selectedSessionId);
+    if (owner !== selectedSessionId) selectSession(owner);
+  }, [groupSideSessions, selectedSessionId, treesQ.data, selectSession]);
 
   return (
     <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
@@ -94,7 +97,7 @@ export function TreeList({ filter }: Props) {
                   <TreeRow
                     key={tree.tree_id}
                     tree={tree}
-                    hideSideSessions={hideSideSessions}
+                    groupSideSessions={groupSideSessions}
                     showDirectory
                     expanded={expandedTreeIds.includes(tree.tree_id)}
                     selectedTreeId={selectedTreeId}
@@ -112,7 +115,7 @@ export function TreeList({ filter }: Props) {
                         <TreeRow
                           key={tree.tree_id}
                           tree={tree}
-                          hideSideSessions={hideSideSessions}
+                          groupSideSessions={groupSideSessions}
                           showDirectory={false}
                           expanded={expandedTreeIds.includes(tree.tree_id)}
                           selectedTreeId={selectedTreeId}
@@ -183,7 +186,7 @@ function DirectorySection({
 
 function TreeRow({
   tree,
-  hideSideSessions,
+  groupSideSessions,
   showDirectory,
   expanded,
   selectedTreeId,
@@ -193,7 +196,7 @@ function TreeRow({
   onSelectSession,
 }: {
   tree: TreeSummary;
-  hideSideSessions: boolean;
+  groupSideSessions: boolean;
   showDirectory: boolean;
   expanded: boolean;
   selectedTreeId: string | null;
@@ -202,16 +205,17 @@ function TreeRow({
   onSelectTree: (id: string) => void;
   onSelectSession: (id: string) => void;
 }) {
-  const visibleSessions = hideSideSessions
+  const visibleSessions = groupSideSessions
     ? tree.sessions.filter((session) => session.thread_source !== "tui_side_chat")
     : tree.sessions;
   const isThisTreeInFocus = selectedTreeId === tree.tree_id;
-  const showSessions = visibleSessions.length > 1 && expanded;
+  const canExpand = groupSideSessions
+    ? tree.sessions.length > 1
+    : visibleSessions.length > 1;
+  const showSessions = canExpand && expanded;
   const treeRowActive = isThisTreeInFocus && !selectedSessionId;
   const activity = tree.latest_activity_ts ? relTime(tree.latest_activity_ts) : "unknown time";
-  const visibleNodeCount = hideSideSessions
-    ? visibleSessions.reduce((sum, session) => sum + session.node_count, 0)
-    : tree.node_count;
+  const visibleNodeCount = tree.node_count;
 
   return (
     <div style={{ marginBottom: 2 }}>
@@ -237,7 +241,7 @@ function TreeRow({
           <span
             style={{ width: "100%", display: "flex", gap: 6, alignItems: "center", minWidth: 0 }}
           >
-            {visibleSessions.length > 1 ? (
+            {canExpand ? (
               <span
                 title={expanded ? "hide sessions" : "show sessions"}
                 onClick={(event) => {
@@ -273,8 +277,8 @@ function TreeRow({
               </span>
             )}
             <span style={{ marginLeft: "auto", flexShrink: 0 }}>
-              {hideSideSessions ? visibleSessions.length : tree.main_session_count} sessions
-              {!hideSideSessions && tree.side_session_count > 0
+              {groupSideSessions ? visibleSessions.length : tree.main_session_count} sessions
+              {!groupSideSessions && tree.side_session_count > 0
                 ? ` · ${tree.side_session_count} side`
                 : ""}
               {` · ${visibleNodeCount} nodes`}
@@ -288,6 +292,25 @@ function TreeRow({
             <SessionRow
               key={session.session_id}
               session={session}
+              groupedSideCount={
+                groupSideSessions
+                  ? sideDescendantIds(tree.sessions, session.session_id).length
+                  : 0
+              }
+              groupedNodeCount={
+                groupSideSessions
+                  ? [session.session_id, ...sideDescendantIds(tree.sessions, session.session_id)]
+                      .map((id) => tree.sessions.find((candidate) => candidate.session_id === id)?.node_count ?? 0)
+                      .reduce((sum, count) => sum + count, 0)
+                  : session.node_count
+              }
+              groupedLastTs={
+                groupSideSessions
+                  ? [session.session_id, ...sideDescendantIds(tree.sessions, session.session_id)]
+                      .map((id) => tree.sessions.find((candidate) => candidate.session_id === id)?.last_ts ?? 0)
+                      .reduce((latest, timestamp) => Math.max(latest, timestamp), 0) || null
+                  : session.last_ts
+              }
               selected={selectedSessionId === session.session_id}
               onSelect={onSelectSession}
             />
@@ -300,10 +323,16 @@ function TreeRow({
 
 function SessionRow({
   session,
+  groupedSideCount,
+  groupedNodeCount,
+  groupedLastTs,
   selected,
   onSelect,
 }: {
   session: SessionSummary;
+  groupedSideCount: number;
+  groupedNodeCount: number;
+  groupedLastTs: number | null;
   selected: boolean;
   onSelect: (id: string) => void;
 }) {
@@ -329,8 +358,9 @@ function SessionRow({
       <span style={{ ...ellipsisFlex, width: "100%", fontSize: 11 }}>{session.title}</span>
       <span style={{ width: "100%", display: "flex", gap: 5, color: C.textFaint, fontSize: 9 }}>
         {session.thread_source === "tui_side_chat" && <span>side</span>}
-        {session.last_ts != null && <span>{relTime(session.last_ts)}</span>}
-        <span style={{ marginLeft: "auto" }}>{session.node_count} nodes</span>
+        {groupedSideCount > 0 && <span>+{groupedSideCount} side</span>}
+        {groupedLastTs != null && <span>{relTime(groupedLastTs)}</span>}
+        <span style={{ marginLeft: "auto" }}>{groupedNodeCount} nodes</span>
       </span>
     </PlainButton>
   );

@@ -1,5 +1,12 @@
 import { create } from "zustand";
-import type { Provider } from "./../api/tauri";
+import type { Provider, SessionRelation } from "./../api/tauri";
+
+export interface ForkMarkerInfo {
+  markerId: string;
+  counterpartMarkerId: string;
+  direction: "to" | "from";
+  relation: SessionRelation;
+}
 
 /// Search scope levels (most permissive first). When no tree is selected
 /// only "all" is meaningful; when a tree is selected "tree" narrows; when a
@@ -40,7 +47,7 @@ interface UiState {
   daysWindow: number; // 0 means "no time filter"
   cwdPattern: string;
   treeListGrouping: TreeListGrouping;
-  hideSideSessions: boolean;
+  groupSideSessions: boolean;
   expandedTreeIds: string[];
 
   /// Three-level focus.
@@ -72,17 +79,19 @@ interface UiState {
   /// GraphCanvas after each layout pass; read by DetailPanel when the
   /// user selects a chain placeholder.
   compressedChains: Record<string, string[]>;
+  forkMarkers: Record<string, ForkMarkerInfo>;
 
   setProviderFilter: (p: Provider | null) => void;
   setDaysWindow: (d: number) => void;
   setCwdPattern: (pattern: string) => void;
   setTreeListGrouping: (grouping: TreeListGrouping) => void;
-  setHideSideSessions: (hide: boolean) => void;
+  setGroupSideSessions: (group: boolean) => void;
   toggleTreeExpanded: (treeId: string) => void;
   setSearchQuery: (q: string) => void;
   setSearchScope: (s: SearchScope) => void;
   setCompressLinear: (v: boolean) => void;
   setCompressedChains: (m: Record<string, string[]>) => void;
+  setForkMarkers: (m: Record<string, ForkMarkerInfo>) => void;
 
   /// Pick a tree from the left rail. Clears session/node focus.
   selectTree: (treeId: string | null) => void;
@@ -93,6 +102,7 @@ interface UiState {
 
   /// Programmatic jump: select a node and request the graph re-center on it.
   focusNode: (treeId: string, sessionId: string, nodeId: string) => void;
+  focusForkMarker: (treeId: string, sessionId: string, markerId: string) => void;
 }
 
 export const useUi = create<UiState>((set, get) => ({
@@ -100,7 +110,7 @@ export const useUi = create<UiState>((set, get) => ({
   daysWindow: 30,
   cwdPattern: initialListPrefs.cwdPattern,
   treeListGrouping: initialListPrefs.treeListGrouping,
-  hideSideSessions: false,
+  groupSideSessions: false,
   expandedTreeIds: [],
 
   selectedTreeId: null,
@@ -113,6 +123,7 @@ export const useUi = create<UiState>((set, get) => ({
   centerOnNodeId: null,
   compressLinear: false,
   compressedChains: {},
+  forkMarkers: {},
 
   setProviderFilter: (p) => set({ providerFilter: p }),
   setDaysWindow: (d) => set({ daysWindow: d }),
@@ -124,7 +135,7 @@ export const useUi = create<UiState>((set, get) => ({
     saveListPrefs(get().cwdPattern, treeListGrouping);
     set({ treeListGrouping });
   },
-  setHideSideSessions: (hideSideSessions) => set({ hideSideSessions }),
+  setGroupSideSessions: (groupSideSessions) => set({ groupSideSessions }),
   toggleTreeExpanded: (treeId) =>
     set((state) => ({
       expandedTreeIds: state.expandedTreeIds.includes(treeId)
@@ -135,6 +146,7 @@ export const useUi = create<UiState>((set, get) => ({
   setSearchScope: (s) => set({ searchScope: s }),
   setCompressLinear: (v) => set({ compressLinear: v }),
   setCompressedChains: (m) => set({ compressedChains: m }),
+  setForkMarkers: (m) => set({ forkMarkers: m }),
 
   selectTree: (treeId) =>
     set({
@@ -159,6 +171,20 @@ export const useUi = create<UiState>((set, get) => ({
       selectedSessionId: sessionId,
       selectedNodeId: nodeId,
       centerOnNodeId: nodeId,
+      centerRequestId: get().centerRequestId + 1,
+      expandedTreeIds: state.expandedTreeIds.includes(treeId)
+        ? state.expandedTreeIds
+        : [...state.expandedTreeIds, treeId],
+    })),
+  focusForkMarker: (treeId, sessionId, markerId) =>
+    set((state) => ({
+      // Fork markers intentionally exist only in a physical-session view.
+      // An explicit relation jump therefore leaves grouped-side mode.
+      groupSideSessions: false,
+      selectedTreeId: treeId,
+      selectedSessionId: sessionId,
+      selectedNodeId: markerId,
+      centerOnNodeId: markerId,
       centerRequestId: get().centerRequestId + 1,
       expandedTreeIds: state.expandedTreeIds.includes(treeId)
         ? state.expandedTreeIds

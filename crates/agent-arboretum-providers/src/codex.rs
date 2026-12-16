@@ -278,6 +278,10 @@ struct TurnState {
     event_ordinal: Option<u64>,
     segment: Option<CodexSegment>,
     node_origins: Vec<CodexNodeOrigin>,
+    /// Side-chat rollouts contain an injected boundary message before the
+    /// real task starts. Its wording is not an API; `task_started` is the
+    /// structural boundary between that prelude and the conversation.
+    side_task_started: bool,
 }
 
 struct TurnBuilder {
@@ -319,6 +323,7 @@ impl TurnState {
             event_ordinal: None,
             segment: None,
             node_origins: Vec::new(),
+            side_task_started: false,
         }
     }
 
@@ -461,7 +466,9 @@ impl TurnState {
                     return;
                 }
                 match head.role {
-                    Some("user") if !is_synthetic_user_context(&text) => {
+                    Some("user")
+                        if !is_synthetic_user_context(&text) && !self.is_side_prelude() =>
+                    {
                         let prompt = truncate(&text, USER_PROMPT_CAP);
                         self.pending_user_prompt = Some(prompt.clone());
                         // Codex 0.16x+ stopped emitting event_msg.user_message;
@@ -513,6 +520,14 @@ impl TurnState {
         self.session
             .as_ref()
             .is_some_and(|s| s.thread_source.as_deref() == Some("subagent"))
+    }
+
+    fn is_side_prelude(&self) -> bool {
+        !self.side_task_started
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|s| s.thread_source.as_deref() == Some("tui_side_chat"))
     }
 
     fn on_inter_agent_metadata(
@@ -667,6 +682,10 @@ impl TurnState {
         };
         match pt.as_str() {
             "user_message" => {
+                if self.is_side_prelude() {
+                    self.pending_user_prompt = None;
+                    return;
+                }
                 let msg: Option<String> = serde_json::from_str::<MessageWithText>(payload.get())
                     .ok()
                     .and_then(|m| m.message)
@@ -722,6 +741,7 @@ impl TurnState {
                 }
             }
             "task_started" => {
+                self.side_task_started = true;
                 if let Some(s) = self.session.as_mut() {
                     s.task_status = Some("running".into());
                 }
@@ -1703,6 +1723,33 @@ mod tests {
             out.nodes[0].searchable_text.matches("one prompt").count(),
             1
         );
+    }
+
+    #[test]
+    fn side_chat_starts_after_task_started_not_injected_boundary() {
+        let path = write_rollout(
+            "side-structural-boundary",
+            &[
+                json!({"timestamp":"2026-08-12T00:00:00Z","type":"session_meta","payload":{"id":"side","cwd":"/work","forked_from_id":"parent","thread_source":"tui_side_chat"}}),
+                json!({"timestamp":"2026-08-12T00:00:00Z","type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"side policy"}]}}),
+                json!({"timestamp":"2026-08-12T00:00:00Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"wording that is deliberately not matched"}]}}),
+                json!({"timestamp":"2026-08-12T00:00:01Z","type":"event_msg","payload":{"type":"task_started"}}),
+                json!({"timestamp":"2026-08-12T00:00:02Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"the real side prompt"}]}}),
+                json!({"timestamp":"2026-08-12T00:00:03Z","type":"event_msg","payload":{"type":"agent_message","message":"answer"}}),
+            ],
+        );
+        let out = parse_codex_file(&path, 0).unwrap();
+        std::fs::remove_file(path).ok();
+
+        assert_eq!(out.nodes.len(), 1);
+        assert_eq!(out.nodes[0].seq, 0);
+        assert_eq!(
+            out.nodes[0].user_prompt.as_deref(),
+            Some("the real side prompt")
+        );
+        assert!(!out.nodes[0]
+            .searchable_text
+            .contains("deliberately not matched"));
     }
 
     #[test]

@@ -104,7 +104,7 @@ pub async fn resolve_codex_forks(store: &Store) -> Result<usize> {
     .await?;
     let forked = store.list_forked_sessions(Provider::Codex).await?;
     let mut edges = Vec::new();
-    for (child_session, _file_path, parent_session) in forked {
+    for (child_session, _file_path, parent_session, thread_source) in forked {
         let Some(child_first) = store.first_turn_of_session(&child_session).await? else {
             continue;
         };
@@ -166,7 +166,11 @@ pub async fn resolve_codex_forks(store: &Store) -> Result<usize> {
         edges.push(Edge {
             from: NodeId(parent_node),
             to: NodeId(child_first),
-            kind,
+            kind: if thread_source == "tui_side_chat" {
+                EdgeKind::Sidechain
+            } else {
+                kind
+            },
             metadata,
         });
     }

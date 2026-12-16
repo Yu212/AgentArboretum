@@ -181,7 +181,14 @@ function fmtTok(n: number): string {
 function MarkerNodeRenderer({ data }: NodeProps<GraphRFNode>) {
   const n = data.node;
   const isCompact = n.kind === "compact_boundary";
-  const color = isCompact ? C.compact.fg : C.rollback.fg;
+  const isFork = n.kind === "fork_marker";
+  const color = isFork
+    ? n.is_sidechain
+      ? C.side.fg
+      : C.compact.fg
+    : isCompact
+      ? C.compact.fg
+      : C.rollback.fg;
   return (
     <div
       style={{
@@ -196,12 +203,31 @@ function MarkerNodeRenderer({ data }: NodeProps<GraphRFNode>) {
         boxShadow: data.selected ? SELECTION_RING : "none",
         cursor: "pointer",
       }}
-      title={isCompact ? "compact" : "rollback"}
+      title={isFork ? undefined : isCompact ? "compact" : "rollback"}
     >
       <Handle type="target" position={Position.Top} style={INVISIBLE_HANDLE} />
-      <MarkerIcon kind={isCompact ? "compact" : "rollback"} color={color} />
+      {isFork ? (
+        <ForkIcon color={color} outgoing={n.label === "fork to"} />
+      ) : (
+        <MarkerIcon kind={isCompact ? "compact" : "rollback"} color={color} />
+      )}
       <Handle type="source" position={Position.Bottom} style={INVISIBLE_HANDLE} />
     </div>
+  );
+}
+
+function ForkIcon({ color, outgoing }: { color: string; outgoing: boolean }) {
+  return (
+    <svg width="15" height="15" viewBox="0 0 16 16" style={{ display: "block" }}>
+      <path
+        d={outgoing ? "M3 3v4c0 3 2 3 5 3h4M9 7l3 3-3 3" : "M13 3v4c0 3-2 3-5 3H4m3-3-3 3 3 3"}
+        stroke={color}
+        strokeWidth="1.8"
+        fill="none"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
   );
 }
 

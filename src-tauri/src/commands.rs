@@ -418,7 +418,7 @@ pub async fn list_directories(
 // Graph views: tree-level (whole family) and session-level (single session)
 // ============================================================================
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct NodeView {
     pub id: String,
     pub label: String,
@@ -437,14 +437,14 @@ pub struct NodeView {
     pub session_id: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct EdgeView {
     pub from: String,
     pub to: String,
     pub kind: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct TreeSession {
     pub session_id: String,
     pub provider: String,
@@ -537,34 +537,93 @@ pub struct SessionView {
     pub first_ts: Option<i64>,
     pub last_ts: Option<i64>,
     pub forked_from_session: Option<String>,
+    /// Physical sessions included in this view. Normally one; when side
+    /// grouping is enabled this also contains recursive side-chat children.
+    pub included_sessions: Vec<TreeSession>,
+    /// Cross-session links touching this physical session. Grouped views do
+    /// not expose markers, so their relation list is intentionally empty.
+    pub relations: Vec<SessionRelation>,
     pub nodes: Vec<NodeView>,
     pub edges: Vec<EdgeView>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SessionRelation {
+    pub id: String,
+    pub kind: String,
+    pub from: RelationEndpoint,
+    pub to: RelationEndpoint,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RelationEndpoint {
+    pub session_id: String,
+    pub session_title: String,
+    pub thread_source: String,
+    pub node_id: String,
+    pub node_label: String,
+    pub started_at: Option<i64>,
 }
 
 #[tauri::command]
 pub async fn get_session_view(
     state: State<'_, AppState>,
     session_id: String,
+    include_side: bool,
 ) -> Result<SessionView, String> {
     let sessions = state.store.list_sessions().await.map_err(to_err)?;
     let row = require_session(&sessions, &session_id)?.clone();
     let tree_id = tree_id_for(&session_index(&sessions), &session_id);
-    let nodes: Vec<NodeView> = state
-        .store
-        .session_nodes(&session_id)
-        .await
-        .map_err(to_err)?
-        .into_iter()
-        .map(|n| node_row_to_view(n, session_id.clone()))
+    let mut included_ids = vec![session_id.clone()];
+    if include_side {
+        let mut index = 0;
+        while index < included_ids.len() {
+            let parent = included_ids[index].clone();
+            for child in sessions.iter().filter(|candidate| {
+                candidate.thread_source == "tui_side_chat"
+                    && candidate.forked_from_session.as_deref() == Some(parent.as_str())
+            }) {
+                if !included_ids.contains(&child.session_id) {
+                    included_ids.push(child.session_id.clone());
+                }
+            }
+            index += 1;
+        }
+    }
+    let included_sessions: Vec<TreeSession> = included_ids
+        .iter()
+        .filter_map(|id| {
+            sessions
+                .iter()
+                .find(|candidate| &candidate.session_id == id)
+        })
+        .map(tree_session_from_row)
         .collect();
+    let mut nodes: Vec<NodeView> = Vec::new();
+    for id in &included_ids {
+        nodes.extend(
+            state
+                .store
+                .session_nodes(id)
+                .await
+                .map_err(to_err)?
+                .into_iter()
+                .map(|node| node_row_to_view(node, id.clone())),
+        );
+    }
     let edges = state
         .store
-        .edges_within(std::slice::from_ref(&session_id))
+        .edges_within(&included_ids)
         .await
         .map_err(to_err)?
         .into_iter()
         .map(|(from, to, kind)| EdgeView { from, to, kind })
         .collect();
+    let relations = if included_ids.len() == 1 {
+        session_relations(&state.store, &sessions, &tree_id, &session_id).await?
+    } else {
+        Vec::new()
+    };
     let title = if row.thread_source == "subagent" {
         row.agent_task
             .clone()
@@ -581,14 +640,99 @@ pub async fn get_session_view(
         thread_source: row.thread_source,
         cwd: row.cwd,
         file_path: row.file_path,
-        node_count: row.node_count,
+        node_count: nodes.len() as i64,
         last_prompt: row.last_prompt,
         first_ts: row.first_ts,
         last_ts: row.last_ts,
         forked_from_session: row.forked_from_session,
+        included_sessions,
+        relations,
         nodes,
         edges,
     })
+}
+
+fn tree_session_from_row(row: &SessionRow) -> TreeSession {
+    TreeSession {
+        session_id: row.session_id.clone(),
+        provider: row.provider.clone(),
+        thread_source: row.thread_source.clone(),
+        title: row.display_title(),
+        cwd: row.cwd.clone(),
+        file_path: row.file_path.clone(),
+        forked_from_session: row.forked_from_session.clone(),
+    }
+}
+
+async fn session_relations(
+    store: &Store,
+    sessions: &[SessionRow],
+    tree_id: &str,
+    selected_session_id: &str,
+) -> Result<Vec<SessionRelation>, String> {
+    let family_ids = tree_session_ids(sessions, tree_id);
+    let by_session: HashMap<&str, &SessionRow> = sessions
+        .iter()
+        .map(|session| (session.session_id.as_str(), session))
+        .collect();
+    let mut nodes: HashMap<String, RelationEndpoint> = HashMap::new();
+    for id in &family_ids {
+        let Some(session) = by_session.get(id.as_str()) else {
+            continue;
+        };
+        for node in store.session_nodes(id).await.map_err(to_err)? {
+            nodes.insert(
+                node.id.clone(),
+                RelationEndpoint {
+                    session_id: id.clone(),
+                    session_title: session.display_title(),
+                    thread_source: session.thread_source.clone(),
+                    node_id: node.id,
+                    node_label: node.user_prompt.unwrap_or(node.title),
+                    started_at: node.started_at,
+                },
+            );
+        }
+    }
+    let mut relations = Vec::new();
+    for (from_id, to_id, kind) in store.edges_within(&family_ids).await.map_err(to_err)? {
+        let (Some(from), Some(to)) = (nodes.get(&from_id), nodes.get(&to_id)) else {
+            continue;
+        };
+        if from.session_id == to.session_id
+            || (from.session_id != selected_session_id && to.session_id != selected_session_id)
+        {
+            continue;
+        }
+        relations.push(SessionRelation {
+            id: format!("{}->{}", from.node_id, to.node_id),
+            kind,
+            from: RelationEndpoint {
+                session_id: from.session_id.clone(),
+                session_title: from.session_title.clone(),
+                thread_source: from.thread_source.clone(),
+                node_id: from.node_id.clone(),
+                node_label: from.node_label.clone(),
+                started_at: from.started_at,
+            },
+            to: RelationEndpoint {
+                session_id: to.session_id.clone(),
+                session_title: to.session_title.clone(),
+                thread_source: to.thread_source.clone(),
+                node_id: to.node_id.clone(),
+                node_label: to.node_label.clone(),
+                started_at: to.started_at,
+            },
+        });
+    }
+    relations.sort_by_key(|relation| {
+        relation
+            .from
+            .started_at
+            .or(relation.to.started_at)
+            .unwrap_or_default()
+    });
+    Ok(relations)
 }
 
 fn node_row_to_view(n: NodeRow, session_id: String) -> NodeView {

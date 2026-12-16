@@ -13,6 +13,7 @@ export function SearchPanel({ query }: { query: string }) {
   const selectedSessionId = useUi((s) => s.selectedSessionId);
   const searchScope = useUi((s) => s.searchScope);
   const cwdPattern = useUi((s) => s.cwdPattern);
+  const groupSideSessions = useUi((s) => s.groupSideSessions);
   const activeCwdPattern = cwdPattern.trim() && !pathPatternError(cwdPattern)
     ? cwdPattern.trim()
     : undefined;
@@ -30,13 +31,20 @@ export function SearchPanel({ query }: { query: string }) {
     queryKey: ["tree-view", selectedTreeId],
     queryFn: () => api.getTreeView(selectedTreeId!),
   });
+  const sessionQ = useQuery({
+    enabled: searchScope === "session" && !!selectedSessionId,
+    queryKey: ["session-view", selectedSessionId, groupSideSessions],
+    queryFn: () => api.getSessionView(selectedSessionId!, groupSideSessions),
+  });
   const sessionScope = useMemo<string[] | undefined>(() => {
-    if (searchScope === "session" && selectedSessionId) return [selectedSessionId];
+    if (searchScope === "session" && selectedSessionId) {
+      return sessionQ.data?.included_sessions.map((session) => session.session_id) ?? [selectedSessionId];
+    }
     if (searchScope === "tree" && treeQ.data) {
       return treeQ.data.sessions.map((s) => s.session_id);
     }
     return undefined;
-  }, [searchScope, selectedSessionId, treeQ.data]);
+  }, [searchScope, selectedSessionId, sessionQ.data, treeQ.data]);
 
   const q = useQuery({
     enabled: debounced.trim().length > 0,
@@ -55,7 +63,16 @@ export function SearchPanel({ query }: { query: string }) {
         <button
           tabIndex={-1}
           key={h.node_id}
-          onClick={() => focusNode(h.tree_id, h.session_id, h.node_id)}
+          onClick={() => {
+            const groupedOwner =
+              groupSideSessions &&
+              selectedSessionId &&
+              h.tree_id === selectedTreeId &&
+              sessionQ.data?.included_sessions.some((session) => session.session_id === h.session_id)
+                ? selectedSessionId
+                : h.session_id;
+            focusNode(h.tree_id, groupedOwner, h.node_id);
+          }}
           title={h.title}
           style={{
             textAlign: "left",

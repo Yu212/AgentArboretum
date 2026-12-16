@@ -8,9 +8,9 @@ use std::path::Path;
 use std::str::FromStr;
 
 // Increment whenever parser semantics require unchanged JSONL files to be
-// rebuilt. Version 9 keeps mid-response Codex compactions inside their active
-// turn so the continuation and final answer remain in the same transcript.
-const INDEX_FORMAT_VERSION: &str = "9";
+// rebuilt. Version 10 recognizes the structural start of Codex side chats and
+// excludes their injected pre-task boundary message.
+const INDEX_FORMAT_VERSION: &str = "10";
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS cache_metadata (
@@ -771,7 +771,8 @@ ON CONFLICT(from_id, to_id, kind) DO UPDATE SET
         Ok(row.map(|r| (r.get(0), r.get(1))))
     }
 
-    /// Returns (session_id, file_path, forked_from_session) for every session
+    /// Returns (session_id, file_path, forked_from_session, thread_source) for
+    /// every session
     /// that declared a parent fork at the thread level. Filtered by provider
     /// because the resolution policy differs: Codex only knows thread-level
     /// fork (last turn → first turn), while Claude already carries explicit
@@ -779,9 +780,10 @@ ON CONFLICT(from_id, to_id, kind) DO UPDATE SET
     pub async fn list_forked_sessions(
         &self,
         provider: Provider,
-    ) -> Result<Vec<(String, String, String)>> {
+    ) -> Result<Vec<(String, String, String, String)>> {
         let rows = sqlx::query(
-            "SELECT session_id, file_path, forked_from_session FROM sessions \
+            "SELECT session_id, file_path, forked_from_session, \
+                    COALESCE(thread_source, 'user') FROM sessions \
              WHERE forked_from_session IS NOT NULL AND provider = ?1 \
                AND COALESCE(thread_source, 'user') != 'subagent'",
         )
@@ -790,7 +792,7 @@ ON CONFLICT(from_id, to_id, kind) DO UPDATE SET
         .await?;
         Ok(rows
             .into_iter()
-            .map(|r| (r.get(0), r.get(1), r.get(2)))
+            .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
             .collect())
     }
 

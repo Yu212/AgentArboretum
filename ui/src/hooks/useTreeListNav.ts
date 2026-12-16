@@ -13,7 +13,7 @@ export function useTreeListNav(filter: TreeFilter) {
   const selectedNodeId = useUi((s) => s.selectedNodeId);
   const searchQuery = useUi((s) => s.searchQuery);
   const grouping = useUi((s) => s.treeListGrouping);
-  const hideSideSessions = useUi((s) => s.hideSideSessions);
+  const groupSideSessions = useUi((s) => s.groupSideSessions);
   const expandedTreeIds = useUi((s) => s.expandedTreeIds);
   const selectTree = useUi((s) => s.selectTree);
   const selectSession = useUi((s) => s.selectSession);
@@ -52,17 +52,18 @@ export function useTreeListNav(filter: TreeFilter) {
     }
     for (const t of visible) {
       out.push({ kind: "tree", treeId: t.tree_id });
-      const sessions = hideSideSessions
+      const sessions = groupSideSessions
         ? t.sessions.filter((session) => session.thread_source !== "tui_side_chat")
         : t.sessions;
-      if (sessions.length > 1 && expandedTreeIds.includes(t.tree_id)) {
+      const canExpand = groupSideSessions ? t.sessions.length > 1 : sessions.length > 1;
+      if (canExpand && expandedTreeIds.includes(t.tree_id)) {
         for (const s of sessions) {
           out.push({ kind: "session", treeId: t.tree_id, sessionId: s.session_id });
         }
       }
     }
     return out;
-  }, [treesQ.data, grouping, hideSideSessions, expandedTreeIds]);
+  }, [treesQ.data, grouping, groupSideSessions, expandedTreeIds]);
 
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
@@ -72,10 +73,13 @@ export function useTreeListNav(filter: TreeFilter) {
       if (e.key === " " && !e.repeat) {
         if (!selectedTreeId) return;
         const tree = treesQ.data?.find((candidate) => candidate.tree_id === selectedTreeId);
-        const sessions = hideSideSessions
+        const sessions = groupSideSessions
           ? tree?.sessions.filter((session) => session.thread_source !== "tui_side_chat")
           : tree?.sessions;
-        if (!tree || !sessions || sessions.length <= 1) return;
+        const canExpand = groupSideSessions
+          ? (tree?.sessions.length ?? 0) > 1
+          : (sessions?.length ?? 0) > 1;
+        if (!tree || !sessions || !canExpand) return;
         toggleTreeExpanded(selectedTreeId);
         e.preventDefault();
         return;
@@ -83,10 +87,13 @@ export function useTreeListNav(filter: TreeFilter) {
       if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
         if (!selectedTreeId) return;
         const tree = treesQ.data?.find((candidate) => candidate.tree_id === selectedTreeId);
-        const sessions = hideSideSessions
+        const sessions = groupSideSessions
           ? tree?.sessions.filter((session) => session.thread_source !== "tui_side_chat")
           : tree?.sessions;
-        if (!tree || !sessions || sessions.length <= 1) return;
+        const canExpand = groupSideSessions
+          ? (tree?.sessions.length ?? 0) > 1
+          : (sessions?.length ?? 0) > 1;
+        if (!tree || !sessions || !canExpand) return;
         const expanded = expandedTreeIds.includes(selectedTreeId);
         if (e.key === "ArrowRight" && !expanded) {
           toggleTreeExpanded(selectedTreeId);
@@ -142,7 +149,7 @@ export function useTreeListNav(filter: TreeFilter) {
     selectedNodeId,
     searchQuery,
     treesQ.data,
-    hideSideSessions,
+    groupSideSessions,
     expandedTreeIds,
     selectTree,
     selectSession,

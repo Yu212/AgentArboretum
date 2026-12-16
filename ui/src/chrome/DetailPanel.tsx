@@ -15,6 +15,7 @@ import { Hint } from "../components/Hint";
 import { C, MONO } from "../theme";
 import { useUi } from "../state/store";
 import { relTime } from "../utils/time";
+import { forkMarkerId } from "../graph/layout";
 
 export function DetailPanel() {
   const selectedTreeId = useUi((s) => s.selectedTreeId);
@@ -23,6 +24,10 @@ export function DetailPanel() {
   const focusNode = useUi((s) => s.focusNode);
   const selectSession = useUi((s) => s.selectSession);
   const compressedChains = useUi((s) => s.compressedChains);
+  const forkMarkers = useUi((s) => s.forkMarkers);
+  const focusForkMarker = useUi((s) => s.focusForkMarker);
+  const selectNode = useUi((s) => s.selectNode);
+  const groupSideSessions = useUi((s) => s.groupSideSessions);
 
   // Tree view is always loaded when a tree is selected — we need its
   // `sessions[]` to render resume points, resolve a clicked node's owning
@@ -36,12 +41,48 @@ export function DetailPanel() {
   // Session view is loaded only when a specific session is selected.
   const sessionQ = useQuery({
     enabled: !!selectedSessionId,
-    queryKey: ["session-view", selectedSessionId],
-    queryFn: () => api.getSessionView(selectedSessionId!),
+    queryKey: ["session-view", selectedSessionId, groupSideSessions],
+    queryFn: () => api.getSessionView(selectedSessionId!, groupSideSessions),
   });
 
   if (!selectedTreeId) {
     return <Hint>Select a tree to begin.</Hint>;
+  }
+
+  const selectedFork = selectedNodeId ? forkMarkers[selectedNodeId] : undefined;
+  if (selectedFork) {
+    const counterpart =
+      selectedFork.direction === "to"
+        ? selectedFork.relation.to
+        : selectedFork.relation.from;
+    return (
+      <div style={paneColScroll}>
+        <h3 style={railH}>
+          {selectedFork.direction === "to" ? "FORK TO" : "FORKED FROM"}
+        </h3>
+        <div style={{ fontSize: 14, lineHeight: 1.4 }}>
+          {counterpart.session_title}
+        </div>
+        <KV k="relation" v={selectedFork.relation.kind.replace("_", " ")} />
+        <KV k="session" v={counterpart.session_id} mono />
+        <KV k="node" v={counterpart.node_label} />
+        {counterpart.started_at != null && counterpart.started_at > 0 && (
+          <KV k="time" v={new Date(counterpart.started_at).toLocaleString()} />
+        )}
+        <PlainButton
+          onClick={() =>
+            focusForkMarker(
+              selectedTreeId,
+              counterpart.session_id,
+              selectedFork.counterpartMarkerId,
+            )
+          }
+          style={relationButtonStyle}
+        >
+          {selectedFork.direction === "to" ? "View branch" : "View parent"}
+        </PlainButton>
+      </div>
+    );
   }
 
   // Compressed-chain placeholder selected: the id lives only in the
@@ -84,7 +125,14 @@ export function DetailPanel() {
   // ── session selected (node not selected) ─────────────────────────
   if (selectedSessionId && sessionQ.data) {
     const s = sessionQ.data;
-    const live = s.nodes.find((n) => n.is_live) ?? null;
+    const lives = s.included_sessions
+      .map((session) => {
+        const node = s.nodes.find(
+          (candidate) => candidate.session_id === session.session_id && candidate.is_live,
+        );
+        return node ? { session, node } : null;
+      })
+      .filter((entry): entry is { session: TreeSession; node: NodeView } => entry !== null);
     return (
       <div style={paneColScroll}>
         <h3 style={railH}>SESSION</h3>
@@ -93,26 +141,38 @@ export function DetailPanel() {
         <KV k="cwd" v={s.cwd ?? "—"} mono />
         <KV k="nodes" v={String(s.node_count)} />
         {s.last_prompt && <KV k="last prompt" v={s.last_prompt} />}
-        {live && (
+        {lives.length > 0 && (
           <ResumePointLinks
-            entries={[
-              {
-                session: {
-                  session_id: s.session_id,
-                  provider: s.provider,
-                  thread_source: s.thread_source,
-                  title: s.title,
-                  cwd: s.cwd,
-                  file_path: s.file_path,
-                  forked_from_session: s.forked_from_session,
-                },
-                node: live,
-              },
-            ]}
-            onJump={(treeId, sid, nid) => focusNode(treeId, sid, nid)}
+            entries={lives}
+            onJump={(treeId, _sid, nid) => focusNode(treeId, s.session_id, nid)}
             treeId={selectedTreeId}
             heading="resume points"
           />
+        )}
+        {s.included_sessions.length === 1 && s.relations.length > 0 && (
+          <div>
+            <h3 style={railH}>CONNECTIONS</h3>
+            <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+              {s.relations.map((relation) => {
+                const outgoing = relation.from.session_id === s.session_id;
+                const counterpart = outgoing ? relation.to : relation.from;
+                return (
+                  <PlainButton
+                    key={relation.id}
+                    onClick={() => selectNode(forkMarkerId(relation, s.session_id))}
+                    style={connectionRowStyle}
+                  >
+                    <span style={{ color: C.textDimmer, fontSize: 10 }}>
+                      {outgoing ? "fork to" : "forked from"}
+                    </span>
+                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      {counterpart.session_title}
+                    </span>
+                  </PlainButton>
+                );
+              })}
+            </div>
+          </div>
         )}
         <PlainButton
           onClick={() => selectSession(null)}
@@ -183,17 +243,8 @@ function findOwningSession(
   if (!node) return null;
   const fromTree = tree?.sessions.find((s) => s.session_id === node.session_id);
   if (fromTree) return fromTree;
-  if (session && session.session_id === node.session_id) {
-    return {
-      session_id: session.session_id,
-      provider: session.provider,
-      thread_source: session.thread_source,
-      title: session.title,
-      cwd: session.cwd,
-      file_path: session.file_path,
-      forked_from_session: session.forked_from_session,
-    };
-  }
+  const included = session?.included_sessions.find((s) => s.session_id === node.session_id);
+  if (included) return included;
   return null;
 }
 
@@ -416,4 +467,30 @@ const kvLabel: React.CSSProperties = {
   textTransform: "uppercase",
   letterSpacing: 0.5,
   marginBottom: 4,
+};
+
+const relationButtonStyle: React.CSSProperties = {
+  background: C.accent,
+  color: C.text,
+  border: `1px solid ${C.borderStrong}`,
+  borderRadius: 4,
+  padding: "6px 10px",
+  fontSize: 11,
+  cursor: "pointer",
+  alignSelf: "flex-start",
+};
+
+const connectionRowStyle: React.CSSProperties = {
+  width: "100%",
+  background: C.bgRaised,
+  color: C.textMuted,
+  border: `1px solid ${C.border}`,
+  borderRadius: 4,
+  padding: "5px 7px",
+  cursor: "pointer",
+  display: "flex",
+  flexDirection: "column",
+  gap: 2,
+  textAlign: "left",
+  minWidth: 0,
 };

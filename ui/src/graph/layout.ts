@@ -1,6 +1,6 @@
 import ELK from "elkjs/lib/elk.bundled.js";
 import { MarkerType, type Edge as RFEdge } from "@xyflow/react";
-import type { EdgeView, NodeView } from "../api/tauri";
+import type { EdgeView, NodeView, SessionRelation } from "../api/tauri";
 import { C } from "../theme";
 import {
   CHAIN_PREFIX,
@@ -26,10 +26,19 @@ export async function layout(
   inputNodes: NodeView[],
   inputEdges: EdgeView[],
   compress: boolean,
+  relations: SessionRelation[] = [],
+  sessionId: string | null = null,
 ): Promise<{ nodes: GraphRFNode[]; edges: RFEdge[] }> {
-  const view = compress
+  const compressed = compress
     ? compressLinearChains(inputNodes, inputEdges)
-    : { nodes: inputNodes, edges: inputEdges };
+    : {
+        nodes: inputNodes,
+        edges: inputEdges,
+        representativeByNode: new Map(inputNodes.map((node) => [node.id, node.id])),
+      };
+  const view = sessionId
+    ? addForkMarkers(compressed, relations, sessionId)
+    : compressed;
   // Group root nodes (no incoming edge) by session. When a session has
   // multiple roots — Claude rewind produces two "no parent" user nodes in
   // the same session — give elk a synthetic parent so they share a rank.
@@ -97,7 +106,9 @@ export async function layout(
       const type: "node" | "marker" | "chain" =
         node.kind === "compressed"
           ? "chain"
-          : node.kind === "compact_boundary" || node.kind === "rollback_marker"
+          : node.kind === "compact_boundary" ||
+              node.kind === "rollback_marker" ||
+              node.kind === "fork_marker"
             ? "marker"
             : "node";
       return {
@@ -112,8 +123,11 @@ export async function layout(
     });
   const edges: RFEdge[] = view.edges.map((e, i) => {
     const sameSession = sessionByNode.get(e.from) === sessionByNode.get(e.to);
+    const touchesForkMarker =
+      view.nodes.find((node) => node.id === e.from)?.kind === "fork_marker" ||
+      view.nodes.find((node) => node.id === e.to)?.kind === "fork_marker";
     const label =
-      e.kind === "sequential"
+      touchesForkMarker || e.kind === "sequential"
         ? undefined
         : e.kind === "fork" && sameSession
           ? "rewind"
@@ -131,6 +145,53 @@ export async function layout(
     };
   });
   return { nodes, edges };
+}
+
+export function forkMarkerId(relation: SessionRelation, sessionId: string): string {
+  const direction = relation.from.session_id === sessionId ? "to" : "from";
+  return `__fork__:${relation.id}:${direction}`;
+}
+
+function addForkMarkers(
+  view: {
+    nodes: NodeView[];
+    edges: EdgeView[];
+    representativeByNode: Map<string, string>;
+  },
+  relations: SessionRelation[],
+  sessionId: string,
+) {
+  const nodes = [...view.nodes];
+  const edges = [...view.edges];
+  for (const relation of relations) {
+    const outgoing = relation.from.session_id === sessionId;
+    const incoming = relation.to.session_id === sessionId;
+    if (!outgoing && !incoming) continue;
+    const endpoint = outgoing ? relation.from : relation.to;
+    const representative = view.representativeByNode.get(endpoint.node_id);
+    if (!representative) continue;
+    const markerId = forkMarkerId(relation, sessionId);
+    nodes.push({
+      id: markerId,
+      label: outgoing ? "fork to" : "forked from",
+      kind: "fork_marker",
+      seq: outgoing ? Number.MAX_SAFE_INTEGER : -1,
+      parent_id: null,
+      is_sidechain: relation.kind === "sidechain",
+      interrupted: false,
+      is_live: false,
+      started_at: endpoint.started_at,
+      tools: [],
+      usage: null,
+      session_id: sessionId,
+    });
+    edges.push({
+      from: outgoing ? representative : markerId,
+      to: outgoing ? markerId : representative,
+      kind: relation.kind,
+    });
+  }
+  return { ...view, nodes, edges };
 }
 
 /// Effective parent of `id`: prefer `parent_id`, else the source of an
@@ -172,7 +233,11 @@ export function chainHiddenIds(n: NodeView): string[] {
 function compressLinearChains(
   inputNodes: NodeView[],
   inputEdges: EdgeView[],
-): { nodes: NodeView[]; edges: EdgeView[] } {
+): {
+  nodes: NodeView[];
+  edges: EdgeView[];
+  representativeByNode: Map<string, string>;
+} {
   const outMap = new Map<string, string[]>();
   const inMap = new Map<string, string[]>();
   for (const e of inputEdges) {
@@ -285,7 +350,15 @@ function compressLinearChains(
     }
   }
 
-  return { nodes: [...visibleNodes, ...placeholders], edges: newEdges };
+  const representativeByNode = new Map<string, string>();
+  for (const node of inputNodes) {
+    representativeByNode.set(node.id, nodeToChain.get(node.id) ?? node.id);
+  }
+  return {
+    nodes: [...visibleNodes, ...placeholders],
+    edges: newEdges,
+    representativeByNode,
+  };
 }
 
 function edgeStyle(kind: string): React.CSSProperties {

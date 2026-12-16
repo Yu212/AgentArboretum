@@ -7,7 +7,7 @@ import {
   useNodesState,
   useReactFlow,
 } from "@xyflow/react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api, type SessionView, type TreeView } from "../api/tauri";
 import { PlainButton } from "../components/Button";
@@ -19,6 +19,7 @@ import {
   centroid,
   chainHiddenIds,
   effectiveParent,
+  forkMarkerId,
   layout,
 } from "./layout";
 import { type GraphRFNode, nodeTypes } from "./renderers";
@@ -37,6 +38,8 @@ export function GraphCanvas({ treeId, sessionId }: Props) {
   const compressLinear = useUi((s) => s.compressLinear);
   const setCompressLinear = useUi((s) => s.setCompressLinear);
   const setCompressedChains = useUi((s) => s.setCompressedChains);
+  const setForkMarkers = useUi((s) => s.setForkMarkers);
+  const groupSideSessions = useUi((s) => s.groupSideSessions);
   const centerRequestId = useUi((s) => s.centerRequestId);
   const centerOnNodeId = useUi((s) => s.centerOnNodeId);
   const { setCenter, getViewport } = useReactFlow();
@@ -44,9 +47,13 @@ export function GraphCanvas({ treeId, sessionId }: Props) {
   // Single conditional fetch — tree-level vs session-level view differ in
   // scope but share the {nodes, edges} shape we need for layout.
   const viewQ = useQuery<TreeView | SessionView>({
-    queryKey: sessionId ? ["session-view", sessionId] : ["tree-view", treeId],
+    queryKey: sessionId
+      ? ["session-view", sessionId, groupSideSessions]
+      : ["tree-view", treeId],
     queryFn: () =>
-      sessionId ? api.getSessionView(sessionId) : api.getTreeView(treeId),
+      sessionId
+        ? api.getSessionView(sessionId, groupSideSessions)
+        : api.getTreeView(treeId),
   });
 
   const view = useMemo<TreeView | SessionView | undefined>(() => {
@@ -60,8 +67,12 @@ export function GraphCanvas({ treeId, sessionId }: Props) {
           sideSessionIds.add(session.session_id);
         }
       }
-    } else if (data.thread_source === "tui_side_chat") {
-      sideSessionIds.add(data.session_id);
+    } else {
+      for (const session of data.included_sessions) {
+        if (session.thread_source === "tui_side_chat") {
+          sideSessionIds.add(session.session_id);
+        }
+      }
     }
 
     // Claude records side status per node; Codex records it per session.
@@ -96,14 +107,27 @@ export function GraphCanvas({ treeId, sessionId }: Props) {
   // Re-layout only when the graph's *structure* changes (view switch, a
   // real node-count change, or compression toggle). Watcher refreshes that
   // don't change structure preserve the user's pan/zoom.
-  const viewKey = sessionId ? `s:${sessionId}` : `t:${treeId}`;
+  const viewKey = sessionId
+    ? `s:${sessionId}:${groupSideSessions ? "group" : "single"}`
+    : `t:${treeId}`;
+  // Keep the empty relation list referentially stable. A fresh `[]` on every
+  // render makes the layout effect below run again after its own setNodes /
+  // setEdges calls, continuously replacing the graph before React Flow can
+  // settle and draw its SVG edge layer.
+  const markerRelations = useMemo(
+    () =>
+      sessionId && view && !("sessions" in view) && view.included_sessions.length === 1
+        ? view.relations
+        : [],
+    [sessionId, view],
+  );
   const structureKey = view
-    ? `${viewKey}:${view.nodes.length}:${view.edges.length}:${compressLinear ? 1 : 0}`
+    ? `${viewKey}:${view.nodes.length}:${view.edges.length}:${markerRelations.map((relation) => relation.id).join(",")}:${compressLinear ? 1 : 0}`
     : "";
   const layoutP = useMemo(
     () =>
       view
-        ? layout(view.nodes, view.edges, compressLinear)
+        ? layout(view.nodes, view.edges, compressLinear, markerRelations, sessionId)
         : Promise.resolve({ nodes: [] as GraphRFNode[], edges: [] as RFEdge[] }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [structureKey],
@@ -116,7 +140,17 @@ export function GraphCanvas({ treeId, sessionId }: Props) {
     let cancelled = false;
     layoutP.then((laid) => {
       if (cancelled) return;
-      setNodes(laid.nodes);
+      // A cross-session marker jump selects its synthetic id before the new
+      // session's async layout is ready. Preserve that current selection as
+      // the freshly laid-out nodes are installed; otherwise every node is
+      // reset to selected=false and the selection effect does not rerun.
+      const currentSelection = useUi.getState().selectedNodeId;
+      setNodes(
+        laid.nodes.map((node) => ({
+          ...node,
+          data: { ...node.data, selected: node.id === currentSelection },
+        })),
+      );
       setEdges(laid.edges);
       // Publish chain → hidden node ids mapping for DetailPanel.
       const chains: Record<string, string[]> = {};
@@ -126,11 +160,28 @@ export function GraphCanvas({ treeId, sessionId }: Props) {
         }
       }
       setCompressedChains(chains);
+      const markers: Parameters<typeof setForkMarkers>[0] = {};
+      if (sessionId) {
+        for (const relation of markerRelations) {
+          const markerId = forkMarkerId(relation, sessionId);
+          const counterpartSessionId =
+            relation.from.session_id === sessionId
+              ? relation.to.session_id
+              : relation.from.session_id;
+          markers[markerId] = {
+            markerId,
+            counterpartMarkerId: forkMarkerId(relation, counterpartSessionId),
+            direction: relation.from.session_id === sessionId ? "to" : "from",
+            relation,
+          };
+        }
+      }
+      setForkMarkers(markers);
     });
     return () => {
       cancelled = true;
     };
-  }, [layoutP, setNodes, setEdges, setCompressedChains]);
+  }, [layoutP, markerRelations, sessionId, setNodes, setEdges, setCompressedChains, setForkMarkers]);
 
   // Highlight selected node — no panning, just style.
   useEffect(() => {
@@ -145,8 +196,10 @@ export function GraphCanvas({ treeId, sessionId }: Props) {
   // Pan to the requested node when an *external* caller (resume points list,
   // search hit jump, compaction continue, …) bumps `centerRequestId`. Plain
   // node clicks on the canvas don't bump it — node is already visible.
+  const centeredRequestRef = useRef(0);
   useEffect(() => {
     if (centerRequestId === 0 || !centerOnNodeId) return;
+    if (centeredRequestRef.current === centerRequestId) return;
     const rfNode = nodes.find((n) => n.id === centerOnNodeId);
     if (!rfNode) return;
     const vp = getViewport();
@@ -156,15 +209,24 @@ export function GraphCanvas({ treeId, sessionId }: Props) {
       (rfNode.position.y ?? 0) + h / 2,
       { zoom: vp.zoom, duration: 250 },
     );
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [centerRequestId]);
+    centeredRequestRef.current = centerRequestId;
+  }, [centerRequestId, centerOnNodeId, nodes, getViewport, setCenter]);
 
   // Arrow keys move focus along the graph structure.
   useEffect(() => {
-    if (selectedNodeId && view && !view.nodes.some((node) => node.id === selectedNodeId)) {
+    const validMarker =
+      !!sessionId &&
+      markerRelations.some((relation) => forkMarkerId(relation, sessionId) === selectedNodeId);
+    if (
+      selectedNodeId &&
+      view &&
+      !view.nodes.some((node) => node.id === selectedNodeId) &&
+      !selectedNodeId.startsWith("__chain__:") &&
+      !validMarker
+    ) {
       selectNode(null);
     }
-  }, [selectedNodeId, view, selectNode]);
+  }, [selectedNodeId, view, selectNode, sessionId, markerRelations]);
 
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {

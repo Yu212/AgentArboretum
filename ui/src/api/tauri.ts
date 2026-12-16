@@ -66,7 +66,7 @@ export interface DirectorySummary {
 export type BackendNodeKind = "turn" | "compact_boundary" | "rollback_marker" | "session_root";
 /// All kinds the UI may render — adds a frontend-only synthetic placeholder
 /// for collapsed linear chains.
-export type NodeKind = BackendNodeKind | "compressed";
+export type NodeKind = BackendNodeKind | "compressed" | "fork_marker";
 
 export interface TokenUsage {
   input: number;
@@ -128,8 +128,26 @@ export interface SessionView {
   first_ts: number | null;
   last_ts: number | null;
   forked_from_session: string | null;
+  included_sessions: TreeSession[];
+  relations: SessionRelation[];
   nodes: NodeView[];
   edges: EdgeView[];
+}
+
+export interface RelationEndpoint {
+  session_id: string;
+  session_title: string;
+  thread_source: string;
+  node_id: string;
+  node_label: string;
+  started_at: number | null;
+}
+
+export interface SessionRelation {
+  id: string;
+  kind: EdgeView["kind"];
+  from: RelationEndpoint;
+  to: RelationEndpoint;
 }
 
 export interface TranscriptEvent {
@@ -294,8 +312,8 @@ export const api = {
     invoke<DirectorySummary[]>("list_directories", { filter }),
   getTreeView: (treeId: string) =>
     invoke<TreeView>("get_tree_view", { treeId }),
-  getSessionView: (sessionId: string) =>
-    invoke<SessionView>("get_session_view", { sessionId }),
+  getSessionView: (sessionId: string, includeSide = false) =>
+    invoke<SessionView>("get_session_view", { sessionId, includeSide }),
   getNode: (nodeId: string) => invoke<NodeDetail>("get_node", { nodeId }),
   getVisualization: (path: string) =>
     invoke<VisualizationDocument>("get_visualization", { path }),
