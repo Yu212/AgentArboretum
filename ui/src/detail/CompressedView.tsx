@@ -1,5 +1,5 @@
 import { useQueries } from "@tanstack/react-query";
-import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, type NodeDetail } from "../api/tauri";
 import { PlainButton } from "../components/Button";
 import { Hint } from "../components/Hint";
@@ -8,11 +8,11 @@ import { useUi } from "../state/store";
 import { EventBlock } from "./transcript/EventBlock";
 import { FilterBar } from "./transcript/FilterBar";
 import {
-  ALWAYS_OFF,
   type MergedEvent,
   type MergedKey,
   mergeToolPairs,
 } from "./transcript/merge";
+import { useTranscriptFilters } from "./transcript/useTranscriptFilters";
 
 /// Right-pane view for a compressed-chain placeholder. Fetches every hidden
 /// node in parallel and presents them as one continuous transcript using
@@ -22,28 +22,44 @@ import {
 export function CompressedView({ nodeIds }: { nodeIds: string[] }) {
   const focusNode = useUi((s) => s.focusNode);
   const selectedTreeId = useUi((s) => s.selectedTreeId);
+  const selectedSessionId = useUi((s) => s.selectedSessionId);
 
-  const queries = useQueries({
-    queries: nodeIds.map((id) => ({
-      queryKey: ["node", id],
-      queryFn: () => api.getNode(id),
-    })),
-  });
-
-  const loading = queries.some((q) => q.isLoading);
-  const errored = queries.find((q) => q.error);
-  const details = useMemo<NodeDetail[]>(
-    () => queries.map((q) => q.data).filter((d): d is NodeDetail => !!d),
-    [queries],
+  const queryOptions = useMemo(
+    () =>
+      nodeIds.map((id) => ({
+        queryKey: ["node", id],
+        queryFn: () => api.getNode(id),
+      })),
+    [nodeIds],
   );
+  const combineQueries = useCallback(
+    (
+      results: Array<{
+        isLoading: boolean;
+        error: Error | null;
+        data: NodeDetail | undefined;
+      }>,
+    ) => ({
+      loading: results.some((q) => q.isLoading),
+      errored: results.find((q) => q.error)?.error ?? null,
+      details: results.map((q) => q.data).filter((d): d is NodeDetail => !!d),
+    }),
+    [],
+  );
+  const { loading, errored, details } = useQueries({
+    queries: queryOptions,
+    combine: combineQueries,
+  });
 
   const groups = useMemo(
     () =>
-      details.map((d) => ({
-        detail: d,
-        merged: mergeToolPairs(d.events, `${d.id}:`),
-      })),
-    [details],
+      loading || errored
+        ? []
+        : details.map((d) => ({
+            detail: d,
+            merged: mergeToolPairs(d.events, `${d.id}:`),
+          })),
+    [details, loading, errored],
   );
 
   const counts = useMemo(() => {
@@ -54,26 +70,14 @@ export function CompressedView({ nodeIds }: { nodeIds: string[] }) {
     return c;
   }, [groups]);
 
-  const [visible, setVisible] = useState<Set<MergedKey>>(() => new Set());
-  useEffect(() => {
-    setVisible((prev) => {
-      const next = new Set(prev);
-      for (const key of counts.keys()) {
-        if (!next.has(key) && !ALWAYS_OFF.has(key)) next.add(key);
-      }
-      return next;
-    });
-  }, [counts]);
-
-  const toggle = (k: MergedKey) =>
-    setVisible((prev) => {
-      const next = new Set(prev);
-      next.has(k) ? next.delete(k) : next.add(k);
-      return next;
-    });
-
-  const [renderMarkdown, setRenderMarkdown] = useState(true);
-  const [renderTex, setRenderTex] = useState(true);
+  const {
+    visible,
+    toggle,
+    renderMarkdown,
+    setRenderMarkdown,
+    renderTex,
+    setRenderTex,
+  } = useTranscriptFilters(counts);
 
   // Refs per section so the index strip can scroll-to-section.
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -110,7 +114,7 @@ export function CompressedView({ nodeIds }: { nodeIds: string[] }) {
   }, [details]);
 
   if (loading) return <Hint>loading {nodeIds.length} nodes…</Hint>;
-  if (errored) return <Hint tone="error">error: {String(errored.error)}</Hint>;
+  if (errored) return <Hint tone="error">error: {String(errored)}</Hint>;
   if (details.length === 0) return <Hint>(no content)</Hint>;
 
   return (
@@ -146,7 +150,11 @@ export function CompressedView({ nodeIds }: { nodeIds: string[] }) {
                 showTop={idx > 0}
                 onJumpToNode={() =>
                   selectedTreeId &&
-                  focusNode(selectedTreeId, detail.session_id, detail.id)
+                  focusNode(
+                    selectedTreeId,
+                    selectedSessionId ?? detail.session_id,
+                    detail.id,
+                  )
                 }
               />
               {filtered.map((m: MergedEvent) => (

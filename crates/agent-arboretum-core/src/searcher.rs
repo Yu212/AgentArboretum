@@ -19,6 +19,10 @@ pub struct SearchHit {
     /// Truncated turn text used for snippet rendering.
     pub snippet: String,
     pub session_id: String,
+    /// Main session whose grouped view contains `session_id`. For ordinary
+    /// sessions this is identical to `session_id`; side chats climb to their
+    /// nearest non-side ancestor.
+    pub view_session_id: String,
     pub tree_id: String,
     pub kind: String,
     pub title: String,
@@ -31,6 +35,7 @@ pub struct SearchHit {
 struct Entry {
     node_id: String,
     session_id: String,
+    view_session_id: String,
     tree_id: String,
     kind: String,
     title: String,
@@ -64,6 +69,20 @@ impl Searcher {
             }
             cur
         };
+        let view_session_id_of = |sid: &str| -> String {
+            let mut cur = sid.to_string();
+            let mut seen = HashSet::new();
+            while let Some(row) = by_id.get(&cur) {
+                if row.thread_source != "tui_side_chat" || !seen.insert(cur.clone()) {
+                    break;
+                }
+                match &row.forked_from_session {
+                    Some(parent) if by_id.contains_key(parent) => cur = parent.clone(),
+                    _ => break,
+                }
+            }
+            cur
+        };
         let rows = sqlx::query(
             "SELECT n.id, n.session_id, n.kind, n.title, n.seq, \
                     COALESCE(n.searchable_text, COALESCE(n.user_prompt, n.title)) AS txt, \
@@ -77,9 +96,11 @@ impl Searcher {
             .map(|r| {
                 let session_id: String = r.get(1);
                 let tree_id = tree_id_of(&session_id);
+                let view_session_id = view_session_id_of(&session_id);
                 Entry {
                     node_id: r.get(0),
                     session_id,
+                    view_session_id,
                     tree_id,
                     kind: r.get(2),
                     title: r.get(3),
@@ -173,6 +194,7 @@ impl Searcher {
                     indices: shift_indices_for_snippet(&e.text, &indices, &snippet),
                     snippet,
                     session_id: e.session_id.clone(),
+                    view_session_id: e.view_session_id.clone(),
                     tree_id: e.tree_id.clone(),
                     kind: e.kind.clone(),
                     title: e.title.clone(),

@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useState } from "react";
+import { useMemo } from "react";
 import type { NodeDetail } from "../api/tauri";
 import { Hint } from "../components/Hint";
 import { EventBlock } from "./transcript/EventBlock";
 import { FilterBar } from "./transcript/FilterBar";
-import { ALWAYS_OFF, type MergedKey, mergeToolPairs } from "./transcript/merge";
+import { type MergedKey, mergeToolPairs } from "./transcript/merge";
+import { useTranscriptFilters } from "./transcript/useTranscriptFilters";
 
 /// Single-node transcript view. The CompressedView (used for collapsed
 /// chains) reuses the same merging + EventBlock primitives from
@@ -16,26 +17,14 @@ export function TranscriptView({ detail }: { detail: NodeDetail }) {
     return c;
   }, [merged]);
 
-  const [visible, setVisible] = useState<Set<MergedKey>>(() => new Set());
-  useEffect(() => {
-    setVisible((prev) => {
-      const next = new Set(prev);
-      for (const key of counts.keys()) {
-        if (!next.has(key) && !ALWAYS_OFF.has(key)) next.add(key);
-      }
-      return next;
-    });
-  }, [counts]);
-
-  const toggle = (k: MergedKey) =>
-    setVisible((prev) => {
-      const next = new Set(prev);
-      next.has(k) ? next.delete(k) : next.add(k);
-      return next;
-    });
-
-  const [renderMarkdown, setRenderMarkdown] = useState(true);
-  const [renderTex, setRenderTex] = useState(true);
+  const {
+    visible,
+    toggle,
+    renderMarkdown,
+    setRenderMarkdown,
+    renderTex,
+    setRenderTex,
+  } = useTranscriptFilters(counts);
 
   const filtered = merged.filter((m) => visible.has(m.key));
 

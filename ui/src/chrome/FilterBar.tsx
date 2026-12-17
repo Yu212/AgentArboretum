@@ -13,7 +13,6 @@ export function FilterBar() {
   const daysWindow = useUi((s) => s.daysWindow);
   const cwdPattern = useUi((s) => s.cwdPattern);
   const grouping = useUi((s) => s.treeListGrouping);
-  const groupSideSessions = useUi((s) => s.groupSideSessions);
   const searchQuery = useUi((s) => s.searchQuery);
   const searchScope = useUi((s) => s.searchScope);
   const selectedTreeId = useUi((s) => s.selectedTreeId);
@@ -22,7 +21,6 @@ export function FilterBar() {
   const setDays = useUi((s) => s.setDaysWindow);
   const setCwdPattern = useUi((s) => s.setCwdPattern);
   const setGrouping = useUi((s) => s.setTreeListGrouping);
-  const setGroupSideSessions = useUi((s) => s.setGroupSideSessions);
   const setSearchQuery = useUi((s) => s.setSearchQuery);
   const setSearchScope = useUi((s) => s.setSearchScope);
   const [pathFocused, setPathFocused] = useState(false);
@@ -130,14 +128,6 @@ export function FilterBar() {
           </Chip>
         </div>
         <div style={{ display: "flex", gap: 4, flexShrink: 0, marginLeft: "auto" }}>
-          <Chip
-            active={groupSideSessions}
-            onClick={() => setGroupSideSessions(!groupSideSessions)}
-            title="Fold side sessions into their parent session"
-            style={{ flexShrink: 0, padding: "2px 6px", fontSize: 10 }}
-          >
-            group side
-          </Chip>
           {DAYS_WINDOWS.map((d) => (
             <Chip
               key={d}

@@ -79,6 +79,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::list_providers,
             commands::list_trees,
+            commands::list_pinned_trees,
             commands::list_directories,
             commands::get_tree_view,
             commands::get_session_view,

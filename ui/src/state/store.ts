@@ -14,7 +14,12 @@ export interface ForkMarkerInfo {
 export type SearchScope = "all" | "tree" | "session";
 export type TreeListGrouping = "recent" | "directory";
 
+export type PinnedTarget =
+  | { kind: "tree"; treeId: string }
+  | { kind: "session"; treeId: string; sessionId: string };
+
 const PREFS_KEY = "agent-arboretum:list-prefs";
+const PINS_KEY = "agent-arboretum:pins-v1";
 
 function loadListPrefs(): { cwdPattern: string; treeListGrouping: TreeListGrouping } {
   try {
@@ -42,13 +47,56 @@ function saveListPrefs(cwdPattern: string, treeListGrouping: TreeListGrouping) {
 
 const initialListPrefs = loadListPrefs();
 
+function pinnedTargetKey(target: PinnedTarget): string {
+  return target.kind === "tree" ? `tree:${target.treeId}` : `session:${target.sessionId}`;
+}
+
+function loadPinnedTargets(): PinnedTarget[] {
+  try {
+    const value: unknown = JSON.parse(localStorage.getItem(PINS_KEY) ?? "[]");
+    if (!Array.isArray(value)) return [];
+    const seen = new Set<string>();
+    const pins: PinnedTarget[] = [];
+    for (const entry of value) {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+      const row = entry as Record<string, unknown>;
+      const target: PinnedTarget | null =
+        row.kind === "tree" && typeof row.treeId === "string"
+          ? { kind: "tree", treeId: row.treeId }
+          : row.kind === "session" &&
+              typeof row.treeId === "string" &&
+              typeof row.sessionId === "string"
+            ? { kind: "session", treeId: row.treeId, sessionId: row.sessionId }
+            : null;
+      if (!target) continue;
+      const key = pinnedTargetKey(target);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      pins.push(target);
+    }
+    return pins;
+  } catch {
+    return [];
+  }
+}
+
+function savePinnedTargets(targets: PinnedTarget[]) {
+  try {
+    localStorage.setItem(PINS_KEY, JSON.stringify(targets));
+  } catch {
+    // Pins still work for the lifetime of the app when persistence is unavailable.
+  }
+}
+
+const initialPinnedTargets = loadPinnedTargets();
+
 interface UiState {
   providerFilter: Provider | null;
   daysWindow: number; // 0 means "no time filter"
   cwdPattern: string;
   treeListGrouping: TreeListGrouping;
-  groupSideSessions: boolean;
   expandedTreeIds: string[];
+  pinnedTargets: PinnedTarget[];
 
   /// Three-level focus.
   ///   selectedTreeId    null = nothing picked
@@ -81,17 +129,27 @@ interface UiState {
   compressedChains: Record<string, string[]>;
   forkMarkers: Record<string, ForkMarkerInfo>;
 
+  /// Transcript display preferences are shared across node changes. Only
+  /// explicit per-kind choices live in the override map; unseen kinds still
+  /// get their normal default when they first appear.
+  transcriptFilterOverrides: Record<string, boolean>;
+  transcriptRenderMarkdown: boolean;
+  transcriptRenderTex: boolean;
+
   setProviderFilter: (p: Provider | null) => void;
   setDaysWindow: (d: number) => void;
   setCwdPattern: (pattern: string) => void;
   setTreeListGrouping: (grouping: TreeListGrouping) => void;
-  setGroupSideSessions: (group: boolean) => void;
   toggleTreeExpanded: (treeId: string) => void;
+  togglePinnedTarget: (target: PinnedTarget) => void;
   setSearchQuery: (q: string) => void;
   setSearchScope: (s: SearchScope) => void;
   setCompressLinear: (v: boolean) => void;
   setCompressedChains: (m: Record<string, string[]>) => void;
   setForkMarkers: (m: Record<string, ForkMarkerInfo>) => void;
+  setTranscriptFilterVisible: (key: string, visible: boolean) => void;
+  setTranscriptRenderMarkdown: (render: boolean) => void;
+  setTranscriptRenderTex: (render: boolean) => void;
 
   /// Pick a tree from the left rail. Clears session/node focus.
   selectTree: (treeId: string | null) => void;
@@ -102,6 +160,7 @@ interface UiState {
 
   /// Programmatic jump: select a node and request the graph re-center on it.
   focusNode: (treeId: string, sessionId: string, nodeId: string) => void;
+  focusSession: (treeId: string, sessionId: string) => void;
   focusForkMarker: (treeId: string, sessionId: string, markerId: string) => void;
 }
 
@@ -110,8 +169,8 @@ export const useUi = create<UiState>((set, get) => ({
   daysWindow: 30,
   cwdPattern: initialListPrefs.cwdPattern,
   treeListGrouping: initialListPrefs.treeListGrouping,
-  groupSideSessions: false,
   expandedTreeIds: [],
+  pinnedTargets: initialPinnedTargets,
 
   selectedTreeId: null,
   selectedSessionId: null,
@@ -124,6 +183,9 @@ export const useUi = create<UiState>((set, get) => ({
   compressLinear: false,
   compressedChains: {},
   forkMarkers: {},
+  transcriptFilterOverrides: {},
+  transcriptRenderMarkdown: true,
+  transcriptRenderTex: true,
 
   setProviderFilter: (p) => set({ providerFilter: p }),
   setDaysWindow: (d) => set({ daysWindow: d }),
@@ -135,18 +197,37 @@ export const useUi = create<UiState>((set, get) => ({
     saveListPrefs(get().cwdPattern, treeListGrouping);
     set({ treeListGrouping });
   },
-  setGroupSideSessions: (groupSideSessions) => set({ groupSideSessions }),
   toggleTreeExpanded: (treeId) =>
     set((state) => ({
       expandedTreeIds: state.expandedTreeIds.includes(treeId)
         ? state.expandedTreeIds.filter((id) => id !== treeId)
         : [...state.expandedTreeIds, treeId],
     })),
+  togglePinnedTarget: (target) =>
+    set((state) => {
+      const key = pinnedTargetKey(target);
+      const exists = state.pinnedTargets.some((item) => pinnedTargetKey(item) === key);
+      const pinnedTargets = exists
+        ? state.pinnedTargets.filter((item) => pinnedTargetKey(item) !== key)
+        : [target, ...state.pinnedTargets];
+      savePinnedTargets(pinnedTargets);
+      return { pinnedTargets };
+    }),
   setSearchQuery: (q) => set({ searchQuery: q }),
   setSearchScope: (s) => set({ searchScope: s }),
   setCompressLinear: (v) => set({ compressLinear: v }),
   setCompressedChains: (m) => set({ compressedChains: m }),
   setForkMarkers: (m) => set({ forkMarkers: m }),
+  setTranscriptFilterVisible: (key, visible) =>
+    set((state) => ({
+      transcriptFilterOverrides: {
+        ...state.transcriptFilterOverrides,
+        [key]: visible,
+      },
+    })),
+  setTranscriptRenderMarkdown: (transcriptRenderMarkdown) =>
+    set({ transcriptRenderMarkdown }),
+  setTranscriptRenderTex: (transcriptRenderTex) => set({ transcriptRenderTex }),
 
   selectTree: (treeId) =>
     set({
@@ -176,11 +257,17 @@ export const useUi = create<UiState>((set, get) => ({
         ? state.expandedTreeIds
         : [...state.expandedTreeIds, treeId],
     })),
+  focusSession: (treeId, sessionId) =>
+    set((state) => ({
+      selectedTreeId: treeId,
+      selectedSessionId: sessionId,
+      selectedNodeId: null,
+      expandedTreeIds: state.expandedTreeIds.includes(treeId)
+        ? state.expandedTreeIds
+        : [...state.expandedTreeIds, treeId],
+    })),
   focusForkMarker: (treeId, sessionId, markerId) =>
     set((state) => ({
-      // Fork markers intentionally exist only in a physical-session view.
-      // An explicit relation jump therefore leaves grouped-side mode.
-      groupSideSessions: false,
       selectedTreeId: treeId,
       selectedSessionId: sessionId,
       selectedNodeId: markerId,

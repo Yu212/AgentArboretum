@@ -13,7 +13,6 @@ export function SearchPanel({ query }: { query: string }) {
   const selectedSessionId = useUi((s) => s.selectedSessionId);
   const searchScope = useUi((s) => s.searchScope);
   const cwdPattern = useUi((s) => s.cwdPattern);
-  const groupSideSessions = useUi((s) => s.groupSideSessions);
   const activeCwdPattern = cwdPattern.trim() && !pathPatternError(cwdPattern)
     ? cwdPattern.trim()
     : undefined;
@@ -33,8 +32,8 @@ export function SearchPanel({ query }: { query: string }) {
   });
   const sessionQ = useQuery({
     enabled: searchScope === "session" && !!selectedSessionId,
-    queryKey: ["session-view", selectedSessionId, groupSideSessions],
-    queryFn: () => api.getSessionView(selectedSessionId!, groupSideSessions),
+    queryKey: ["session-view", selectedSessionId],
+    queryFn: () => api.getSessionView(selectedSessionId!),
   });
   const sessionScope = useMemo<string[] | undefined>(() => {
     if (searchScope === "session" && selectedSessionId) {
@@ -63,16 +62,7 @@ export function SearchPanel({ query }: { query: string }) {
         <button
           tabIndex={-1}
           key={h.node_id}
-          onClick={() => {
-            const groupedOwner =
-              groupSideSessions &&
-              selectedSessionId &&
-              h.tree_id === selectedTreeId &&
-              sessionQ.data?.included_sessions.some((session) => session.session_id === h.session_id)
-                ? selectedSessionId
-                : h.session_id;
-            focusNode(h.tree_id, groupedOwner, h.node_id);
-          }}
+          onClick={() => focusNode(h.tree_id, h.view_session_id, h.node_id)}
           title={h.title}
           style={{
             textAlign: "left",

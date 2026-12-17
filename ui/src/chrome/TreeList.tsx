@@ -5,7 +5,7 @@ import { PlainButton } from "../components/Button";
 import { Hint } from "../components/Hint";
 import { ProviderDot } from "../components/ProviderDot";
 import { SearchPanel } from "../search/SearchPanel";
-import { useUi } from "../state/store";
+import { type PinnedTarget, useUi } from "../state/store";
 import { C, MONO, providerColor } from "../theme";
 import { compactPath } from "../utils/pathFilter";
 import { relTime } from "../utils/time";
@@ -21,16 +21,22 @@ interface DirectoryGroup {
   latest: number;
 }
 
+function pinKey(target: PinnedTarget): string {
+  return target.kind === "tree" ? `tree:${target.treeId}` : `session:${target.sessionId}`;
+}
+
 export function TreeList({ filter }: Props) {
   const searchQuery = useUi((s) => s.searchQuery);
   const selectedTreeId = useUi((s) => s.selectedTreeId);
   const selectedSessionId = useUi((s) => s.selectedSessionId);
   const grouping = useUi((s) => s.treeListGrouping);
-  const groupSideSessions = useUi((s) => s.groupSideSessions);
   const expandedTreeIds = useUi((s) => s.expandedTreeIds);
+  const pinnedTargets = useUi((s) => s.pinnedTargets);
   const selectTree = useUi((s) => s.selectTree);
   const selectSession = useUi((s) => s.selectSession);
+  const focusSession = useUi((s) => s.focusSession);
   const toggleTreeExpanded = useUi((s) => s.toggleTreeExpanded);
+  const togglePinnedTarget = useUi((s) => s.togglePinnedTarget);
 
   const treesQ = useQuery({
     queryKey: ["trees", filter],
@@ -42,6 +48,23 @@ export function TreeList({ filter }: Props) {
     xs.sort((a, b) => (b.latest_activity_ts ?? 0) - (a.latest_activity_ts ?? 0));
     return xs;
   }, [treesQ.data]);
+  const pinnedTreeIds = useMemo(
+    () => [...new Set(pinnedTargets.map((target) => target.treeId))].sort(),
+    [pinnedTargets],
+  );
+  const pinnedTreesQ = useQuery({
+    enabled: pinnedTreeIds.length > 0,
+    queryKey: ["pinned-trees", pinnedTreeIds.join(",")],
+    queryFn: () => api.listPinnedTrees(pinnedTreeIds),
+  });
+  const pinnedTreesById = useMemo(
+    () => new Map((pinnedTreesQ.data ?? []).map((tree) => [tree.tree_id, tree])),
+    [pinnedTreesQ.data],
+  );
+  const pinnedKeys = useMemo(
+    () => new Set(pinnedTargets.map(pinKey)),
+    [pinnedTargets],
+  );
 
   const directoryGroups = useMemo<DirectoryGroup[]>(() => {
     const groups = new Map<string, DirectoryGroup>();
@@ -63,29 +86,68 @@ export function TreeList({ filter }: Props) {
 
   useEffect(() => {
     if (!treesQ.data || !selectedTreeId) return;
-    if (!treesQ.data.some((tree) => tree.tree_id === selectedTreeId)) selectTree(null);
-  }, [treesQ.data, selectedTreeId, selectTree]);
+    const existsInList = treesQ.data.some((tree) => tree.tree_id === selectedTreeId);
+    const existsInPins = pinnedTreesById.has(selectedTreeId);
+    if (!existsInList && !existsInPins && !pinnedTreesQ.isLoading) selectTree(null);
+  }, [treesQ.data, pinnedTreesById, pinnedTreesQ.isLoading, selectedTreeId, selectTree]);
 
   useEffect(() => {
-    if (!groupSideSessions || !selectedSessionId || !treesQ.data) return;
-    const tree = treesQ.data.find((candidate) =>
+    if (!selectedSessionId) return;
+    const allTrees = [...(treesQ.data ?? []), ...(pinnedTreesQ.data ?? [])];
+    const tree = allTrees.find((candidate) =>
       candidate.sessions.some((session) => session.session_id === selectedSessionId),
     );
     if (!tree) return;
     const owner = owningMainSessionId(tree.sessions, selectedSessionId);
     if (owner !== selectedSessionId) selectSession(owner);
-  }, [groupSideSessions, selectedSessionId, treesQ.data, selectSession]);
+  }, [selectedSessionId, treesQ.data, pinnedTreesQ.data, selectSession]);
 
   return (
     <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
-      <h3 style={railH}>
-        {searchQuery.trim()
-          ? "SEARCH RESULTS"
-          : `${grouping === "directory" ? "DIRECTORIES" : "TREES"}${
-              treesQ.data ? ` (${treesQ.data.length})` : ""
-            }`}
-      </h3>
       <div style={scrollList}>
+        {!searchQuery.trim() && pinnedTargets.length > 0 && (
+          <section style={pinnedSectionStyle}>
+            <h3 style={railH}>PINNED</h3>
+            {pinnedTreesQ.isLoading && <Hint>loading pins…</Hint>}
+            {pinnedTreesQ.error && (
+              <Hint tone="error">error: {String(pinnedTreesQ.error)}</Hint>
+            )}
+            {!pinnedTreesQ.isLoading &&
+              pinnedTargets.map((target) => {
+                const tree = pinnedTreesById.get(target.treeId);
+                const session =
+                  target.kind === "session"
+                    ? tree?.sessions.find((item) => item.session_id === target.sessionId)
+                    : undefined;
+                return (
+                  <PinnedRow
+                    key={pinKey(target)}
+                    target={target}
+                    tree={tree}
+                    session={session}
+                    selected={
+                      target.kind === "tree"
+                        ? selectedTreeId === target.treeId && !selectedSessionId
+                        : selectedSessionId === target.sessionId
+                    }
+                    onSelect={() => {
+                      if (!tree) return;
+                      if (target.kind === "tree") selectTree(target.treeId);
+                      else if (session) focusSession(target.treeId, target.sessionId);
+                    }}
+                    onUnpin={() => togglePinnedTarget(target)}
+                  />
+                );
+              })}
+          </section>
+        )}
+        <h3 style={railH}>
+          {searchQuery.trim()
+            ? "SEARCH RESULTS"
+            : `${grouping === "directory" ? "DIRECTORIES" : "TREES"}${
+                treesQ.data ? ` (${treesQ.data.length})` : ""
+              }`}
+        </h3>
         {searchQuery.trim() ? (
           <SearchPanel query={searchQuery} />
         ) : (
@@ -97,12 +159,23 @@ export function TreeList({ filter }: Props) {
                   <TreeRow
                     key={tree.tree_id}
                     tree={tree}
-                    groupSideSessions={groupSideSessions}
                     showDirectory
+                    pinned={pinnedKeys.has(`tree:${tree.tree_id}`)}
+                    pinnedSessionIds={pinnedKeys}
                     expanded={expandedTreeIds.includes(tree.tree_id)}
                     selectedTreeId={selectedTreeId}
                     selectedSessionId={selectedSessionId}
                     onToggle={() => toggleTreeExpanded(tree.tree_id)}
+                    onTogglePin={() =>
+                      togglePinnedTarget({ kind: "tree", treeId: tree.tree_id })
+                    }
+                    onToggleSessionPin={(sessionId) =>
+                      togglePinnedTarget({
+                        kind: "session",
+                        treeId: tree.tree_id,
+                        sessionId,
+                      })
+                    }
                     onSelectTree={selectTree}
                     onSelectSession={selectSession}
                   />
@@ -115,12 +188,23 @@ export function TreeList({ filter }: Props) {
                         <TreeRow
                           key={tree.tree_id}
                           tree={tree}
-                          groupSideSessions={groupSideSessions}
                           showDirectory={false}
+                          pinned={pinnedKeys.has(`tree:${tree.tree_id}`)}
+                          pinnedSessionIds={pinnedKeys}
                           expanded={expandedTreeIds.includes(tree.tree_id)}
                           selectedTreeId={selectedTreeId}
                           selectedSessionId={selectedSessionId}
                           onToggle={() => toggleTreeExpanded(tree.tree_id)}
+                          onTogglePin={() =>
+                            togglePinnedTarget({ kind: "tree", treeId: tree.tree_id })
+                          }
+                          onToggleSessionPin={(sessionId) =>
+                            togglePinnedTarget({
+                              kind: "session",
+                              treeId: tree.tree_id,
+                              sessionId,
+                            })
+                          }
                           onSelectTree={selectTree}
                           onSelectSession={selectSession}
                         />
@@ -184,34 +268,139 @@ function DirectorySection({
   );
 }
 
+function PinnedRow({
+  target,
+  tree,
+  session,
+  selected,
+  onSelect,
+  onUnpin,
+}: {
+  target: PinnedTarget;
+  tree: TreeSummary | undefined;
+  session: SessionSummary | undefined;
+  selected: boolean;
+  onSelect: () => void;
+  onUnpin: () => void;
+}) {
+  const missing = !tree || (target.kind === "session" && !session);
+  const title = target.kind === "tree" ? tree?.title : session?.title;
+  const groupedSessionNodeCount =
+    tree && session
+      ? [session.session_id, ...sideDescendantIds(tree.sessions, session.session_id)]
+          .map(
+            (id) =>
+              tree.sessions.find((candidate) => candidate.session_id === id)?.node_count ?? 0,
+          )
+          .reduce((sum, count) => sum + count, 0)
+      : 0;
+  const subtitle = missing
+    ? "missing"
+    : target.kind === "tree"
+      ? `${tree!.main_session_count} sessions · ${tree!.node_count} nodes`
+      : `session · ${groupedSessionNodeCount} nodes`;
+  return (
+    <PlainButton
+      onClick={onSelect}
+      title={title ?? (target.kind === "tree" ? target.treeId : target.sessionId)}
+      style={{
+        width: "100%",
+        minWidth: 0,
+        textAlign: "left",
+        background: selected ? C.accent : "transparent",
+        color: missing ? C.textFaint : selected ? C.text : C.textMuted,
+        border: 0,
+        borderRadius: 4,
+        padding: "3px 5px",
+        cursor: missing ? "default" : "pointer",
+        display: "flex",
+        flexDirection: "column",
+        gap: 2,
+      }}
+    >
+      <span style={{ width: "100%", display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+        {tree ? <ProviderDot provider={tree.provider} /> : <span style={{ width: 7 }} />}
+        <span style={{ ...ellipsisFlex, fontSize: 12, lineHeight: 1.25 }}>
+          {title ?? (target.kind === "tree" ? target.treeId : target.sessionId)}
+        </span>
+        <PinIndicator onClick={onUnpin} title="Unpin (L)" />
+      </span>
+      <span style={{ width: "100%", display: "flex", gap: 5, color: C.textFaint, fontSize: 9 }}>
+        <span>{target.kind}</span>
+        {tree?.primary_cwd && (
+          <span title={tree.primary_cwd} style={ellipsisFlex}>
+            {compactPath(tree.primary_cwd)}
+          </span>
+        )}
+        <span style={{ marginLeft: "auto", flexShrink: 0 }}>{subtitle}</span>
+      </span>
+    </PlainButton>
+  );
+}
+
+function PinIndicator({ onClick, title }: { onClick: () => void; title: string }) {
+  return (
+    <span
+      role="button"
+      title={title}
+      aria-label={title}
+      onClick={(event) => {
+        event.stopPropagation();
+        onClick();
+      }}
+      style={{
+        width: 13,
+        height: 13,
+        flexShrink: 0,
+        display: "inline-flex",
+        alignItems: "center",
+        justifyContent: "center",
+        color: C.textDim,
+        cursor: "pointer",
+      }}
+    >
+      <svg width="11" height="11" viewBox="0 0 24 24" aria-hidden="true">
+        <path
+          d="M9 3h6l-.7 5.1 3.2 3.2v1.2h-4.7V21l-.8 1-.8-1v-8.5H6.5v-1.2l3.2-3.2L9 3Z"
+          fill="currentColor"
+        />
+      </svg>
+    </span>
+  );
+}
+
 function TreeRow({
   tree,
-  groupSideSessions,
   showDirectory,
+  pinned,
+  pinnedSessionIds,
   expanded,
   selectedTreeId,
   selectedSessionId,
   onToggle,
+  onTogglePin,
+  onToggleSessionPin,
   onSelectTree,
   onSelectSession,
 }: {
   tree: TreeSummary;
-  groupSideSessions: boolean;
   showDirectory: boolean;
+  pinned: boolean;
+  pinnedSessionIds: Set<string>;
   expanded: boolean;
   selectedTreeId: string | null;
   selectedSessionId: string | null;
   onToggle: () => void;
+  onTogglePin: () => void;
+  onToggleSessionPin: (sessionId: string) => void;
   onSelectTree: (id: string) => void;
   onSelectSession: (id: string) => void;
 }) {
-  const visibleSessions = groupSideSessions
-    ? tree.sessions.filter((session) => session.thread_source !== "tui_side_chat")
-    : tree.sessions;
+  const visibleSessions = tree.sessions.filter(
+    (session) => session.thread_source !== "tui_side_chat",
+  );
   const isThisTreeInFocus = selectedTreeId === tree.tree_id;
-  const canExpand = groupSideSessions
-    ? tree.sessions.length > 1
-    : visibleSessions.length > 1;
+  const canExpand = tree.sessions.length > 1;
   const showSessions = canExpand && expanded;
   const treeRowActive = isThisTreeInFocus && !selectedSessionId;
   const activity = tree.latest_activity_ts ? relTime(tree.latest_activity_ts) : "unknown time";
@@ -266,6 +455,7 @@ function TreeRow({
               <ProviderDot provider={tree.provider} />
             )}
             <span style={{ ...ellipsisFlex, fontSize: 12, lineHeight: 1.25 }}>{tree.title}</span>
+            {pinned && <PinIndicator onClick={onTogglePin} title="Unpin tree (L)" />}
           </span>
           <span
             style={{ width: "100%", display: "flex", gap: 5, color: C.textFaint, fontSize: 9, minWidth: 0 }}
@@ -277,10 +467,7 @@ function TreeRow({
               </span>
             )}
             <span style={{ marginLeft: "auto", flexShrink: 0 }}>
-              {groupSideSessions ? visibleSessions.length : tree.main_session_count} sessions
-              {!groupSideSessions && tree.side_session_count > 0
-                ? ` · ${tree.side_session_count} side`
-                : ""}
+              {visibleSessions.length} sessions
               {` · ${visibleNodeCount} nodes`}
             </span>
           </span>
@@ -292,27 +479,17 @@ function TreeRow({
             <SessionRow
               key={session.session_id}
               session={session}
-              groupedSideCount={
-                groupSideSessions
-                  ? sideDescendantIds(tree.sessions, session.session_id).length
-                  : 0
-              }
-              groupedNodeCount={
-                groupSideSessions
-                  ? [session.session_id, ...sideDescendantIds(tree.sessions, session.session_id)]
-                      .map((id) => tree.sessions.find((candidate) => candidate.session_id === id)?.node_count ?? 0)
-                      .reduce((sum, count) => sum + count, 0)
-                  : session.node_count
-              }
-              groupedLastTs={
-                groupSideSessions
-                  ? [session.session_id, ...sideDescendantIds(tree.sessions, session.session_id)]
-                      .map((id) => tree.sessions.find((candidate) => candidate.session_id === id)?.last_ts ?? 0)
-                      .reduce((latest, timestamp) => Math.max(latest, timestamp), 0) || null
-                  : session.last_ts
-              }
+              groupedSideCount={sideDescendantIds(tree.sessions, session.session_id).length}
+              groupedNodeCount={[session.session_id, ...sideDescendantIds(tree.sessions, session.session_id)]
+                .map((id) => tree.sessions.find((candidate) => candidate.session_id === id)?.node_count ?? 0)
+                .reduce((sum, count) => sum + count, 0)}
+              groupedLastTs={[session.session_id, ...sideDescendantIds(tree.sessions, session.session_id)]
+                .map((id) => tree.sessions.find((candidate) => candidate.session_id === id)?.last_ts ?? 0)
+                .reduce((latest, timestamp) => Math.max(latest, timestamp), 0) || null}
+              pinned={pinnedSessionIds.has(`session:${session.session_id}`)}
               selected={selectedSessionId === session.session_id}
               onSelect={onSelectSession}
+              onTogglePin={() => onToggleSessionPin(session.session_id)}
             />
           ))}
         </div>
@@ -326,15 +503,19 @@ function SessionRow({
   groupedSideCount,
   groupedNodeCount,
   groupedLastTs,
+  pinned,
   selected,
   onSelect,
+  onTogglePin,
 }: {
   session: SessionSummary;
   groupedSideCount: number;
   groupedNodeCount: number;
   groupedLastTs: number | null;
+  pinned: boolean;
   selected: boolean;
   onSelect: (id: string) => void;
+  onTogglePin: () => void;
 }) {
   return (
     <PlainButton
@@ -355,9 +536,13 @@ function SessionRow({
         minWidth: 0,
       }}
     >
-      <span style={{ ...ellipsisFlex, width: "100%", fontSize: 11 }}>{session.title}</span>
+      <span
+        style={{ width: "100%", display: "flex", alignItems: "center", gap: 5, minWidth: 0 }}
+      >
+        <span style={{ ...ellipsisFlex, fontSize: 11 }}>{session.title}</span>
+        {pinned && <PinIndicator onClick={onTogglePin} title="Unpin session (L)" />}
+      </span>
       <span style={{ width: "100%", display: "flex", gap: 5, color: C.textFaint, fontSize: 9 }}>
-        {session.thread_source === "tui_side_chat" && <span>side</span>}
         {groupedSideCount > 0 && <span>+{groupedSideCount} side</span>}
         {groupedLastTs != null && <span>{relTime(groupedLastTs)}</span>}
         <span style={{ marginLeft: "auto" }}>{groupedNodeCount} nodes</span>
@@ -381,6 +566,12 @@ const scrollList: React.CSSProperties = {
   marginRight: -6,
   paddingRight: 10,
   minWidth: 0,
+};
+
+const pinnedSectionStyle: React.CSSProperties = {
+  borderBottom: `1px solid ${C.border}`,
+  paddingBottom: 5,
+  marginBottom: 8,
 };
 
 const railH: React.CSSProperties = {

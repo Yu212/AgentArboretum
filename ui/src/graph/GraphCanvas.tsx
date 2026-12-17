@@ -19,6 +19,7 @@ import {
   centroid,
   chainHiddenIds,
   effectiveParent,
+  forkMarkerDirection,
   forkMarkerId,
   layout,
 } from "./layout";
@@ -39,7 +40,6 @@ export function GraphCanvas({ treeId, sessionId }: Props) {
   const setCompressLinear = useUi((s) => s.setCompressLinear);
   const setCompressedChains = useUi((s) => s.setCompressedChains);
   const setForkMarkers = useUi((s) => s.setForkMarkers);
-  const groupSideSessions = useUi((s) => s.groupSideSessions);
   const centerRequestId = useUi((s) => s.centerRequestId);
   const centerOnNodeId = useUi((s) => s.centerOnNodeId);
   const { setCenter, getViewport } = useReactFlow();
@@ -48,11 +48,11 @@ export function GraphCanvas({ treeId, sessionId }: Props) {
   // scope but share the {nodes, edges} shape we need for layout.
   const viewQ = useQuery<TreeView | SessionView>({
     queryKey: sessionId
-      ? ["session-view", sessionId, groupSideSessions]
+      ? ["session-view", sessionId]
       : ["tree-view", treeId],
     queryFn: () =>
       sessionId
-        ? api.getSessionView(sessionId, groupSideSessions)
+        ? api.getSessionView(sessionId)
         : api.getTreeView(treeId),
   });
 
@@ -108,7 +108,7 @@ export function GraphCanvas({ treeId, sessionId }: Props) {
   // real node-count change, or compression toggle). Watcher refreshes that
   // don't change structure preserve the user's pan/zoom.
   const viewKey = sessionId
-    ? `s:${sessionId}:${groupSideSessions ? "group" : "single"}`
+    ? `s:${sessionId}`
     : `t:${treeId}`;
   // Keep the empty relation list referentially stable. A fresh `[]` on every
   // render makes the layout effect below run again after its own setNodes /
@@ -116,18 +116,33 @@ export function GraphCanvas({ treeId, sessionId }: Props) {
   // settle and draw its SVG edge layer.
   const markerRelations = useMemo(
     () =>
-      sessionId && view && !("sessions" in view) && view.included_sessions.length === 1
+      sessionId && view && !("sessions" in view)
         ? view.relations
         : [],
     [sessionId, view],
   );
+  const markerSessionIds = useMemo(
+    () =>
+      sessionId && view && !("sessions" in view)
+        ? new Set(view.included_sessions.map((session) => session.session_id))
+        : new Set<string>(),
+    [sessionId, view],
+  );
+  const markerScopeKey = [...markerSessionIds].sort().join(",");
   const structureKey = view
-    ? `${viewKey}:${view.nodes.length}:${view.edges.length}:${markerRelations.map((relation) => relation.id).join(",")}:${compressLinear ? 1 : 0}`
+    ? `${viewKey}:${view.nodes.length}:${view.edges.length}:${markerScopeKey}:${markerRelations.map((relation) => relation.id).join(",")}:${compressLinear ? 1 : 0}`
     : "";
   const layoutP = useMemo(
     () =>
       view
-        ? layout(view.nodes, view.edges, compressLinear, markerRelations, sessionId)
+        ? layout(
+            view.nodes,
+            view.edges,
+            compressLinear,
+            markerRelations,
+            sessionId,
+            markerSessionIds,
+          )
         : Promise.resolve({ nodes: [] as GraphRFNode[], edges: [] as RFEdge[] }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [structureKey],
@@ -163,15 +178,15 @@ export function GraphCanvas({ treeId, sessionId }: Props) {
       const markers: Parameters<typeof setForkMarkers>[0] = {};
       if (sessionId) {
         for (const relation of markerRelations) {
-          const markerId = forkMarkerId(relation, sessionId);
-          const counterpartSessionId =
-            relation.from.session_id === sessionId
-              ? relation.to.session_id
-              : relation.from.session_id;
+          const direction = forkMarkerDirection(relation, markerSessionIds);
+          const markerId = forkMarkerId(relation, direction);
           markers[markerId] = {
             markerId,
-            counterpartMarkerId: forkMarkerId(relation, counterpartSessionId),
-            direction: relation.from.session_id === sessionId ? "to" : "from",
+            counterpartMarkerId: forkMarkerId(
+              relation,
+              direction === "to" ? "from" : "to",
+            ),
+            direction,
             relation,
           };
         }
@@ -181,7 +196,7 @@ export function GraphCanvas({ treeId, sessionId }: Props) {
     return () => {
       cancelled = true;
     };
-  }, [layoutP, markerRelations, sessionId, setNodes, setEdges, setCompressedChains, setForkMarkers]);
+  }, [layoutP, markerRelations, markerSessionIds, sessionId, setNodes, setEdges, setCompressedChains, setForkMarkers]);
 
   // Highlight selected node — no panning, just style.
   useEffect(() => {
@@ -216,7 +231,10 @@ export function GraphCanvas({ treeId, sessionId }: Props) {
   useEffect(() => {
     const validMarker =
       !!sessionId &&
-      markerRelations.some((relation) => forkMarkerId(relation, sessionId) === selectedNodeId);
+      markerRelations.some(
+        (relation) =>
+          forkMarkerId(relation, forkMarkerDirection(relation, markerSessionIds)) === selectedNodeId,
+      );
     if (
       selectedNodeId &&
       view &&
@@ -226,7 +244,7 @@ export function GraphCanvas({ treeId, sessionId }: Props) {
     ) {
       selectNode(null);
     }
-  }, [selectedNodeId, view, selectNode, sessionId, markerRelations]);
+  }, [selectedNodeId, view, selectNode, sessionId, markerRelations, markerSessionIds]);
 
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {

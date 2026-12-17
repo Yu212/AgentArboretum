@@ -28,6 +28,7 @@ export async function layout(
   compress: boolean,
   relations: SessionRelation[] = [],
   sessionId: string | null = null,
+  sessionScopeIds: Set<string> = new Set(),
 ): Promise<{ nodes: GraphRFNode[]; edges: RFEdge[] }> {
   const compressed = compress
     ? compressLinearChains(inputNodes, inputEdges)
@@ -37,7 +38,7 @@ export async function layout(
         representativeByNode: new Map(inputNodes.map((node) => [node.id, node.id])),
       };
   const view = sessionId
-    ? addForkMarkers(compressed, relations, sessionId)
+    ? addForkMarkers(compressed, relations, sessionId, sessionScopeIds)
     : compressed;
   // Group root nodes (no incoming edge) by session. When a session has
   // multiple roots — Claude rewind produces two "no parent" user nodes in
@@ -147,8 +148,19 @@ export async function layout(
   return { nodes, edges };
 }
 
-export function forkMarkerId(relation: SessionRelation, sessionId: string): string {
-  const direction = relation.from.session_id === sessionId ? "to" : "from";
+export type ForkMarkerDirection = "from" | "to";
+
+export function forkMarkerDirection(
+  relation: SessionRelation,
+  sessionScopeIds: Set<string>,
+): ForkMarkerDirection {
+  return sessionScopeIds.has(relation.from.session_id) ? "to" : "from";
+}
+
+export function forkMarkerId(
+  relation: SessionRelation,
+  direction: ForkMarkerDirection,
+): string {
   return `__fork__:${relation.id}:${direction}`;
 }
 
@@ -160,17 +172,17 @@ function addForkMarkers(
   },
   relations: SessionRelation[],
   sessionId: string,
+  sessionScopeIds: Set<string>,
 ) {
   const nodes = [...view.nodes];
   const edges = [...view.edges];
   for (const relation of relations) {
-    const outgoing = relation.from.session_id === sessionId;
-    const incoming = relation.to.session_id === sessionId;
-    if (!outgoing && !incoming) continue;
+    const direction = forkMarkerDirection(relation, sessionScopeIds);
+    const outgoing = direction === "to";
     const endpoint = outgoing ? relation.from : relation.to;
     const representative = view.representativeByNode.get(endpoint.node_id);
     if (!representative) continue;
-    const markerId = forkMarkerId(relation, sessionId);
+    const markerId = forkMarkerId(relation, direction);
     nodes.push({
       id: markerId,
       label: outgoing ? "fork to" : "forked from",

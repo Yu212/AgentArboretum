@@ -15,7 +15,8 @@ import { Hint } from "../components/Hint";
 import { C, MONO } from "../theme";
 import { useUi } from "../state/store";
 import { relTime } from "../utils/time";
-import { forkMarkerId } from "../graph/layout";
+import { owningMainSessionId } from "../utils/sessionGrouping";
+import { forkMarkerDirection, forkMarkerId } from "../graph/layout";
 
 export function DetailPanel() {
   const selectedTreeId = useUi((s) => s.selectedTreeId);
@@ -27,7 +28,6 @@ export function DetailPanel() {
   const forkMarkers = useUi((s) => s.forkMarkers);
   const focusForkMarker = useUi((s) => s.focusForkMarker);
   const selectNode = useUi((s) => s.selectNode);
-  const groupSideSessions = useUi((s) => s.groupSideSessions);
 
   // Tree view is always loaded when a tree is selected — we need its
   // `sessions[]` to render resume points, resolve a clicked node's owning
@@ -41,8 +41,8 @@ export function DetailPanel() {
   // Session view is loaded only when a specific session is selected.
   const sessionQ = useQuery({
     enabled: !!selectedSessionId,
-    queryKey: ["session-view", selectedSessionId, groupSideSessions],
-    queryFn: () => api.getSessionView(selectedSessionId!, groupSideSessions),
+    queryKey: ["session-view", selectedSessionId],
+    queryFn: () => api.getSessionView(selectedSessionId!),
   });
 
   if (!selectedTreeId) {
@@ -73,7 +73,7 @@ export function DetailPanel() {
           onClick={() =>
             focusForkMarker(
               selectedTreeId,
-              counterpart.session_id,
+              counterpart.view_session_id,
               selectedFork.counterpartMarkerId,
             )
           }
@@ -149,17 +149,24 @@ export function DetailPanel() {
             heading="resume points"
           />
         )}
-        {s.included_sessions.length === 1 && s.relations.length > 0 && (
+        {s.relations.length > 0 && (
           <div>
             <h3 style={railH}>CONNECTIONS</h3>
             <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
               {s.relations.map((relation) => {
-                const outgoing = relation.from.session_id === s.session_id;
+                const scope = new Set(
+                  s.included_sessions.map((session) => session.session_id),
+                );
+                const outgoing = scope.has(relation.from.session_id);
                 const counterpart = outgoing ? relation.to : relation.from;
                 return (
                   <PlainButton
                     key={relation.id}
-                    onClick={() => selectNode(forkMarkerId(relation, s.session_id))}
+                    onClick={() => {
+                      selectNode(
+                        forkMarkerId(relation, forkMarkerDirection(relation, scope)),
+                      );
+                    }}
                     style={connectionRowStyle}
                   >
                     <span style={{ color: C.textDimmer, fontSize: 10 }}>
@@ -210,7 +217,9 @@ export function DetailPanel() {
       <TreeCwd sessions={tree.sessions} />
       <ResumePointLinks
         entries={liveByTree}
-        onJump={(treeId, sid, nid) => focusNode(treeId, sid, nid)}
+        onJump={(treeId, sid, nid) =>
+          focusNode(treeId, owningMainSessionId(tree.sessions, sid), nid)
+        }
         treeId={tree.tree_id}
         heading="resume points"
       />

@@ -136,6 +136,7 @@ export interface SessionView {
 
 export interface RelationEndpoint {
   session_id: string;
+  view_session_id: string;
   session_title: string;
   thread_source: string;
   node_id: string;
@@ -296,6 +297,7 @@ export interface SearchHit {
   indices: number[];
   snippet: string;
   session_id: string;
+  view_session_id: string;
   tree_id: string;
   kind: string;
   title: string;
@@ -308,12 +310,14 @@ export const api = {
   listProviders: () => invoke<ProviderStatus[]>("list_providers"),
   listTrees: (filter: TreeFilter = {}) =>
     invoke<TreeSummary[]>("list_trees", { filter }),
+  listPinnedTrees: (treeIds: string[]) =>
+    invoke<TreeSummary[]>("list_pinned_trees", { treeIds }),
   listDirectories: (filter: TreeFilter = {}) =>
     invoke<DirectorySummary[]>("list_directories", { filter }),
   getTreeView: (treeId: string) =>
     invoke<TreeView>("get_tree_view", { treeId }),
-  getSessionView: (sessionId: string, includeSide = false) =>
-    invoke<SessionView>("get_session_view", { sessionId, includeSide }),
+  getSessionView: (sessionId: string) =>
+    invoke<SessionView>("get_session_view", { sessionId }),
   getNode: (nodeId: string) => invoke<NodeDetail>("get_node", { nodeId }),
   getVisualization: (path: string) =>
     invoke<VisualizationDocument>("get_visualization", { path }),

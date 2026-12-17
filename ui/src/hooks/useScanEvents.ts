@@ -26,6 +26,7 @@ export function useScanEvents(): {
       }),
       listen("watcher:node-added", () => {
         qc.invalidateQueries({ queryKey: ["trees"] });
+        qc.invalidateQueries({ queryKey: ["pinned-trees"] });
         qc.invalidateQueries({ queryKey: ["tree-view"] });
         qc.invalidateQueries({ queryKey: ["session-view"] });
         qc.invalidateQueries({ queryKey: ["node"] });
@@ -35,6 +36,7 @@ export function useScanEvents(): {
       }),
       listen("watcher:file-removed", () => {
         qc.invalidateQueries({ queryKey: ["trees"] });
+        qc.invalidateQueries({ queryKey: ["pinned-trees"] });
         qc.invalidateQueries({ queryKey: ["providers"] });
       }),
     ];

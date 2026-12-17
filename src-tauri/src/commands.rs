@@ -237,9 +237,32 @@ pub async fn list_trees(
     state: State<'_, AppState>,
     filter: TreeFilter,
 ) -> Result<Vec<TreeSummary>, String> {
+    build_tree_summaries(&state.store, filter, None).await
+}
+
+/// Resolve pinned tree/session targets independently of the active list
+/// filters. The UI stores a tree id alongside every pin, so returning compact
+/// tree summaries is enough to render both target kinds without shipping the
+/// entire unfiltered tree list to the webview.
+#[tauri::command]
+pub async fn list_pinned_trees(
+    state: State<'_, AppState>,
+    tree_ids: Vec<String>,
+) -> Result<Vec<TreeSummary>, String> {
+    let only_tree_ids: HashSet<String> = tree_ids.into_iter().collect();
+    if only_tree_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    build_tree_summaries(&state.store, TreeFilter::default(), Some(&only_tree_ids)).await
+}
+
+async fn build_tree_summaries(
+    store: &Store,
+    filter: TreeFilter,
+    only_tree_ids: Option<&HashSet<String>>,
+) -> Result<Vec<TreeSummary>, String> {
     let cwd_pattern = CwdPattern::compile(filter.cwd_pattern.as_deref())?;
-    let rows: Vec<SessionRow> = state
-        .store
+    let rows: Vec<SessionRow> = store
         .list_sessions()
         .await
         .map_err(to_err)?
@@ -259,6 +282,9 @@ pub async fn list_trees(
     let mut trees: Vec<TreeSummary> = groups
         .into_iter()
         .filter_map(|(tree_id, mut group)| {
+            if only_tree_ids.is_some_and(|ids| !ids.contains(&tree_id)) {
+                return None;
+            }
             // Skip the entire tree if no session in it matches the filter —
             // matching one session is enough to include the whole tree.
             let matching_session_ids: HashSet<String> = group
@@ -537,11 +563,10 @@ pub struct SessionView {
     pub first_ts: Option<i64>,
     pub last_ts: Option<i64>,
     pub forked_from_session: Option<String>,
-    /// Physical sessions included in this view. Normally one; when side
-    /// grouping is enabled this also contains recursive side-chat children.
+    /// Main session plus all recursive side-chat descendants grouped into it.
     pub included_sessions: Vec<TreeSession>,
-    /// Cross-session links touching this physical session. Grouped views do
-    /// not expose markers, so their relation list is intentionally empty.
+    /// Cross-session links that cross the grouped view's boundary. Internal
+    /// side-chat links are already real graph edges and are omitted here.
     pub relations: Vec<SessionRelation>,
     pub nodes: Vec<NodeView>,
     pub edges: Vec<EdgeView>,
@@ -558,6 +583,7 @@ pub struct SessionRelation {
 #[derive(Debug, Serialize)]
 pub struct RelationEndpoint {
     pub session_id: String,
+    pub view_session_id: String,
     pub session_title: String,
     pub thread_source: String,
     pub node_id: String,
@@ -569,26 +595,25 @@ pub struct RelationEndpoint {
 pub async fn get_session_view(
     state: State<'_, AppState>,
     session_id: String,
-    include_side: bool,
 ) -> Result<SessionView, String> {
     let sessions = state.store.list_sessions().await.map_err(to_err)?;
+    let by_id = session_index(&sessions);
+    let session_id = grouped_session_id_for(&by_id, &session_id);
     let row = require_session(&sessions, &session_id)?.clone();
-    let tree_id = tree_id_for(&session_index(&sessions), &session_id);
+    let tree_id = tree_id_for(&by_id, &session_id);
     let mut included_ids = vec![session_id.clone()];
-    if include_side {
-        let mut index = 0;
-        while index < included_ids.len() {
-            let parent = included_ids[index].clone();
-            for child in sessions.iter().filter(|candidate| {
-                candidate.thread_source == "tui_side_chat"
-                    && candidate.forked_from_session.as_deref() == Some(parent.as_str())
-            }) {
-                if !included_ids.contains(&child.session_id) {
-                    included_ids.push(child.session_id.clone());
-                }
+    let mut index = 0;
+    while index < included_ids.len() {
+        let parent = included_ids[index].clone();
+        for child in sessions.iter().filter(|candidate| {
+            candidate.thread_source == "tui_side_chat"
+                && candidate.forked_from_session.as_deref() == Some(parent.as_str())
+        }) {
+            if !included_ids.contains(&child.session_id) {
+                included_ids.push(child.session_id.clone());
             }
-            index += 1;
         }
+        index += 1;
     }
     let included_sessions: Vec<TreeSession> = included_ids
         .iter()
@@ -619,11 +644,7 @@ pub async fn get_session_view(
         .into_iter()
         .map(|(from, to, kind)| EdgeView { from, to, kind })
         .collect();
-    let relations = if included_ids.len() == 1 {
-        session_relations(&state.store, &sessions, &tree_id, &session_id).await?
-    } else {
-        Vec::new()
-    };
+    let relations = session_relations(&state.store, &sessions, &tree_id, &included_ids).await?;
     let title = if row.thread_source == "subagent" {
         row.agent_task
             .clone()
@@ -668,7 +689,7 @@ async fn session_relations(
     store: &Store,
     sessions: &[SessionRow],
     tree_id: &str,
-    selected_session_id: &str,
+    included_session_ids: &[String],
 ) -> Result<Vec<SessionRelation>, String> {
     let family_ids = tree_session_ids(sessions, tree_id);
     let by_session: HashMap<&str, &SessionRow> = sessions
@@ -685,6 +706,7 @@ async fn session_relations(
                 node.id.clone(),
                 RelationEndpoint {
                     session_id: id.clone(),
+                    view_session_id: grouped_session_id_for(&by_session, id),
                     session_title: session.display_title(),
                     thread_source: session.thread_source.clone(),
                     node_id: node.id,
@@ -694,14 +716,15 @@ async fn session_relations(
             );
         }
     }
+    let included: HashSet<&str> = included_session_ids.iter().map(String::as_str).collect();
     let mut relations = Vec::new();
     for (from_id, to_id, kind) in store.edges_within(&family_ids).await.map_err(to_err)? {
         let (Some(from), Some(to)) = (nodes.get(&from_id), nodes.get(&to_id)) else {
             continue;
         };
-        if from.session_id == to.session_id
-            || (from.session_id != selected_session_id && to.session_id != selected_session_id)
-        {
+        let from_inside = included.contains(from.session_id.as_str());
+        let to_inside = included.contains(to.session_id.as_str());
+        if from.session_id == to.session_id || from_inside == to_inside {
             continue;
         }
         relations.push(SessionRelation {
@@ -709,6 +732,7 @@ async fn session_relations(
             kind,
             from: RelationEndpoint {
                 session_id: from.session_id.clone(),
+                view_session_id: from.view_session_id.clone(),
                 session_title: from.session_title.clone(),
                 thread_source: from.thread_source.clone(),
                 node_id: from.node_id.clone(),
@@ -717,6 +741,7 @@ async fn session_relations(
             },
             to: RelationEndpoint {
                 session_id: to.session_id.clone(),
+                view_session_id: to.view_session_id.clone(),
                 session_title: to.session_title.clone(),
                 thread_source: to.thread_source.clone(),
                 node_id: to.node_id.clone(),
@@ -810,6 +835,24 @@ fn tree_id_for(by_id: &HashMap<&str, &SessionRow>, session_id: &str) -> String {
     while let Some(row) = by_id.get(cur.as_str()) {
         match &row.forked_from_session {
             Some(p) if by_id.contains_key(p.as_str()) => cur = p.clone(),
+            _ => break,
+        }
+    }
+    cur
+}
+
+/// Side chats are always rendered inside their nearest non-side ancestor.
+/// Accepting physical side ids here keeps search hits and old saved links
+/// usable while exposing one canonical session view to the frontend.
+fn grouped_session_id_for(by_id: &HashMap<&str, &SessionRow>, session_id: &str) -> String {
+    let mut cur = session_id.to_string();
+    let mut seen = HashSet::new();
+    while let Some(row) = by_id.get(cur.as_str()) {
+        if row.thread_source != "tui_side_chat" || !seen.insert(cur.clone()) {
+            break;
+        }
+        match &row.forked_from_session {
+            Some(parent) if by_id.contains_key(parent.as_str()) => cur = parent.clone(),
             _ => break,
         }
     }
