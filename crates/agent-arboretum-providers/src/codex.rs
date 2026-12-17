@@ -282,6 +282,16 @@ struct TurnState {
     /// real task starts. Its wording is not an API; `task_started` is the
     /// structural boundary between that prelude and the conversation.
     side_task_started: bool,
+    /// Codex may compact between complete assistant messages while the same
+    /// task is still running. In that case `assistant_messages_incomplete` is
+    /// false even though the response continues after compaction. Track the
+    /// task lifecycle separately so the compacted record stays inside the
+    /// current user turn.
+    task_in_progress: bool,
+    /// `task_started` precedes the user message in current Codex rollouts.
+    /// This prevents a compact in that short pre-user interval from being
+    /// attached to the preceding turn merely because its builder is open.
+    current_turn_belongs_to_task: bool,
 }
 
 struct TurnBuilder {
@@ -324,6 +334,8 @@ impl TurnState {
             segment: None,
             node_origins: Vec::new(),
             side_task_started: false,
+            task_in_progress: false,
+            current_turn_belongs_to_task: false,
         }
     }
 
@@ -644,6 +656,9 @@ impl TurnState {
     /// emitted by older Codex versions (`response_item.message` followed by
     /// `event_msg.user_message`).
     fn accept_user_prompt(&mut self, prompt: String, ts: i64, line_start: u64, line_end: u64) {
+        if self.task_in_progress {
+            self.current_turn_belongs_to_task = true;
+        }
         if self.cur.as_ref().is_some_and(|b| {
             matches!(b.kind, NodeKind::Turn) && b.user_prompt.as_deref() == Some(prompt.as_str())
         }) {
@@ -714,6 +729,8 @@ impl TurnState {
                 }
             }
             "turn_aborted" => {
+                self.task_in_progress = false;
+                self.current_turn_belongs_to_task = false;
                 if let Some(s) = self.session.as_mut() {
                     s.task_status = Some("aborted".into());
                     if let Ok(p) = serde_json::from_str::<TurnAbortedPayload>(payload.get()) {
@@ -742,12 +759,16 @@ impl TurnState {
             }
             "task_started" => {
                 self.side_task_started = true;
+                self.task_in_progress = true;
+                self.current_turn_belongs_to_task = false;
                 if let Some(s) = self.session.as_mut() {
                     s.task_status = Some("running".into());
                 }
                 self.touch_turn(ts, line_end);
             }
             "task_complete" => {
+                self.task_in_progress = false;
+                self.current_turn_belongs_to_task = false;
                 if let Some(s) = self.session.as_mut() {
                     s.task_status = Some("completed".into());
                     if let Ok(p) = serde_json::from_str::<TaskCompletePayload>(payload.get()) {
@@ -906,7 +927,8 @@ impl TurnState {
         let response_continues = compacted
             .as_ref()
             .and_then(|p| p.retained_context.as_ref())
-            .is_some_and(|ctx| ctx.assistant_messages_incomplete);
+            .is_some_and(|ctx| ctx.assistant_messages_incomplete)
+            || (self.task_in_progress && self.current_turn_belongs_to_task);
         if response_continues && self.cur.is_some() {
             // Codex can compact while an assistant response is still in
             // progress. That is an implementation detail inside the current
@@ -1670,6 +1692,50 @@ mod tests {
         assert!(transcript
             .iter()
             .any(|event| event.kind == "compact_summary"));
+        assert_eq!(out.nodes[1].parent.as_ref(), Some(&first.id));
+
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn keeps_running_task_compaction_inside_turn_when_messages_are_complete() {
+        let path = write_rollout(
+            "running-task-compaction",
+            &[
+                json!({"timestamp":"2026-12-17T15:25:49Z","ordinal":0,"type":"session_meta","payload":{"id":"session","cwd":"/work","thread_source":"user"}}),
+                json!({"timestamp":"2026-12-17T15:25:50Z","ordinal":1,"type":"event_msg","payload":{"type":"task_started"}}),
+                json!({"timestamp":"2026-12-17T15:25:51Z","ordinal":2,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"plan it"}]}}),
+                json!({"timestamp":"2026-12-17T15:25:52Z","ordinal":3,"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"first update"}]}}),
+                json!({"timestamp":"2026-12-17T15:28:13Z","ordinal":4,"type":"compacted","payload":{"message":"","replacement_history":[],"retained_context":{"assistant_messages_incomplete":false,"incomplete":false,"user_messages_incomplete":false}}}),
+                json!({"timestamp":"2026-12-17T15:28:17Z","ordinal":5,"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"continued after compact"}]}}),
+                json!({"timestamp":"2026-12-17T15:32:38Z","ordinal":6,"type":"event_msg","payload":{"type":"task_complete"}}),
+                json!({"timestamp":"2026-12-17T15:38:48Z","ordinal":7,"type":"event_msg","payload":{"type":"task_started"}}),
+                json!({"timestamp":"2026-12-17T15:38:49Z","ordinal":8,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"next question"}]}}),
+                json!({"timestamp":"2026-12-17T15:38:53Z","ordinal":9,"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"next answer"}]}}),
+                json!({"timestamp":"2026-12-17T15:41:07Z","ordinal":10,"type":"event_msg","payload":{"type":"task_complete"}}),
+            ],
+        );
+        let out = parse_codex_file(&path, 0).unwrap();
+
+        assert_eq!(out.nodes.len(), 2);
+        assert!(!out
+            .nodes
+            .iter()
+            .any(|node| matches!(node.kind, NodeKind::CompactBoundary)));
+        let first = &out.nodes[0];
+        assert_eq!(first.user_prompt.as_deref(), Some("plan it"));
+        assert!(first.searchable_text.contains("first update"));
+        assert!(first.searchable_text.contains("continued after compact"));
+        let transcript = crate::transcript::read_transcript(
+            &path,
+            Provider::Codex,
+            first.byte_start,
+            first.byte_end,
+        )
+        .unwrap();
+        assert!(transcript.iter().any(|event| {
+            event.kind == "assistant" && event.text.as_deref() == Some("continued after compact")
+        }));
         assert_eq!(out.nodes[1].parent.as_ref(), Some(&first.id));
 
         std::fs::remove_file(path).ok();

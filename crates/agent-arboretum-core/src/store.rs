@@ -8,9 +8,9 @@ use std::path::Path;
 use std::str::FromStr;
 
 // Increment whenever parser semantics require unchanged JSONL files to be
-// rebuilt. Version 10 recognizes the structural start of Codex side chats and
-// excludes their injected pre-task boundary message.
-const INDEX_FORMAT_VERSION: &str = "10";
+// rebuilt. Version 11 keeps compaction inside a running Codex task even when
+// the retained assistant message itself is marked complete.
+const INDEX_FORMAT_VERSION: &str = "11";
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS cache_metadata (
