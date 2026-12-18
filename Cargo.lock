@@ -58,6 +58,7 @@ dependencies = [
  "agent-arboretum-indexer",
  "agent-arboretum-providers",
  "anyhow",
+ "base64 0.22.1",
  "chrono",
  "globset",
  "serde",

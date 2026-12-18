@@ -1,5 +1,6 @@
 import { C, MONO } from "../../theme";
 import { PreBlock } from "./MarkdownBlock";
+import { TranscriptImage } from "./TranscriptImage";
 
 export interface ToolBitsData {
   name?: string;
@@ -114,31 +115,15 @@ export function ImageBits({ images }: { images: { dataUrl: string }[] }) {
   return (
     <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
       {images.map((img, i) => (
-        <img
+        <TranscriptImage
           key={i}
           src={img.dataUrl}
           alt=""
-          style={{
-            maxWidth: 200,
-            maxHeight: 200,
-            objectFit: "contain",
-            background: C.bgInput,
-            border: `1px solid ${C.border}`,
-            borderRadius: 4,
-            cursor: "pointer",
-          }}
-          onClick={() => openInNewWindow(img.dataUrl)}
+          maxWidth={200}
+          maxHeight={200}
         />
       ))}
     </div>
-  );
-}
-
-function openInNewWindow(dataUrl: string) {
-  const w = window.open("", "_blank");
-  if (!w) return;
-  w.document.write(
-    `<body style="margin:0;background:#000"><img src="${dataUrl}" style="max-width:100vw;max-height:100vh;display:block;margin:auto;"/></body>`,
   );
 }
 

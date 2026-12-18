@@ -80,6 +80,20 @@ struct FunctionCallOutput {
 }
 
 #[derive(Deserialize)]
+struct CustomToolCallOutput<'a> {
+    #[serde(default, borrow)]
+    output: Vec<CustomToolOutputItem<'a>>,
+}
+
+#[derive(Deserialize)]
+struct CustomToolOutputItem<'a> {
+    #[serde(rename = "type", default, borrow)]
+    ty: Option<&'a str>,
+    #[serde(default, borrow)]
+    image_url: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
 struct ReasoningPayload {
     #[serde(default)]
     summary: Vec<ContentItem>,
@@ -329,6 +343,27 @@ fn on_response_item(payload: &RawValue, ts: i64, offset: u64, out: &mut Vec<Tran
                 });
             }
         }
+        "custom_tool_call_output" => {
+            let Ok(output) = serde_json::from_str::<CustomToolCallOutput<'_>>(payload.get()) else {
+                return;
+            };
+            for item in output.output {
+                if item.ty != Some("input_image") {
+                    continue;
+                }
+                let Some(url) = item.image_url.filter(|url| is_renderable_image_url(url)) else {
+                    continue;
+                };
+                out.push(TranscriptEvent {
+                    kind: "image".into(),
+                    ts_ms: ts,
+                    text: Some("(image)".into()),
+                    image_data_url: Some(url.to_string()),
+                    raw_offset: offset,
+                    ..Default::default()
+                });
+            }
+        }
         "custom_tool_call" | "web_search_call" => {
             out.push(TranscriptEvent {
                 kind: "tool_use".into(),
@@ -342,6 +377,10 @@ fn on_response_item(payload: &RawValue, ts: i64, offset: u64, out: &mut Vec<Tran
         }
         _ => {}
     }
+}
+
+fn is_renderable_image_url(url: &str) -> bool {
+    url.starts_with("data:image/") || url.starts_with("https://") || url.starts_with("http://")
 }
 
 fn on_event_msg(payload: &RawValue, ts: i64, offset: u64, out: &mut Vec<TranscriptEvent>) {
@@ -499,6 +538,29 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert_eq!(out[0].text.as_deref(), Some("question"));
         assert_eq!(out[1].text.as_deref(), Some("answer"));
+    }
+
+    #[test]
+    fn reads_images_from_custom_tool_call_output() {
+        let input = lines(&[json!({
+            "timestamp":"2026-12-18T10:25:58Z",
+            "type":"response_item",
+            "payload":{
+                "type":"custom_tool_call_output",
+                "call_id":"call_1",
+                "output":[
+                    {"type":"input_text","text":"Script completed"},
+                    {"type":"input_image","image_url":"data:image/png;base64,aGVsbG8=","detail":"original"}
+                ]
+            }
+        })]);
+        let out = events(&input);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].kind, "image");
+        assert_eq!(
+            out[0].image_data_url.as_deref(),
+            Some("data:image/png;base64,aGVsbG8=")
+        );
     }
 
     #[test]

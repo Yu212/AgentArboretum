@@ -34,7 +34,12 @@ export function RichTranscriptText({
             context={visualizationContext}
           />
         ) : renderMarkdown ? (
-          <MarkdownBlock key={`text:${index}`} text={segment.text} renderTex={renderTex} />
+          <MarkdownBlock
+            key={`text:${index}`}
+            text={segment.text}
+            renderTex={renderTex}
+            nodeId={visualizationContext.nodeId}
+          />
         ) : (
           <PreBlock key={`text:${index}`} text={segment.text} />
         ),

@@ -6,6 +6,7 @@ use agent_arboretum_providers::{
     build_tool_trace, read_byte_range, read_compaction, read_transcript, CompactBeforeMessage,
     ToolEvent, TranscriptEvent,
 };
+use base64::Engine;
 use globset::{GlobBuilder, GlobMatcher};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -982,6 +983,7 @@ pub async fn get_node(state: State<'_, AppState>, node_id: String) -> Result<Nod
 // ============================================================================
 
 const MAX_VISUALIZATION_BYTES: u64 = 1_000_000;
+const MAX_TRANSCRIPT_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
 
 #[derive(Debug, Serialize)]
 pub struct VisualizationDocument {
@@ -989,6 +991,97 @@ pub struct VisualizationDocument {
     pub fragment: String,
     pub size_bytes: u64,
     pub modified_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TranscriptImage {
+    pub path: String,
+    pub data_url: String,
+    pub size_bytes: u64,
+}
+
+/// Read a local image referenced by Markdown in a transcript. Relative paths
+/// belong to the selected node's working directory; absolute paths are kept
+/// absolute. Returning a data URL avoids granting the webview general file
+/// access.
+#[tauri::command]
+pub async fn get_transcript_image(
+    state: State<'_, AppState>,
+    node_id: String,
+    source: String,
+) -> Result<TranscriptImage, String> {
+    let loc = require_node_loc(&state.store, &node_id).await?;
+    let cwd = loc.cwd;
+    tokio::task::spawn_blocking(move || load_transcript_image(&source, cwd.as_deref()))
+        .await
+        .map_err(to_err)?
+}
+
+fn load_transcript_image(source: &str, cwd: Option<&str>) -> Result<TranscriptImage, String> {
+    if source.is_empty() || source.contains('\0') {
+        return Err("image path is empty or invalid".into());
+    }
+    let source_path = Path::new(source);
+    let path = if source_path.is_absolute() {
+        source_path.to_path_buf()
+    } else {
+        let cwd =
+            cwd.ok_or_else(|| "node has no working directory for a relative image".to_string())?;
+        Path::new(cwd).join(source_path)
+    };
+
+    let link_meta = std::fs::symlink_metadata(&path)
+        .map_err(|error| format!("cannot read image metadata: {error}"))?;
+    if link_meta.file_type().is_symlink() || !link_meta.is_file() {
+        return Err("image source must be a regular, non-symlink file".into());
+    }
+
+    let file = std::fs::File::open(&path).map_err(|error| format!("cannot open image: {error}"))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("cannot read image metadata: {error}"))?;
+    if !metadata.is_file() {
+        return Err("image source must be a regular file".into());
+    }
+    if metadata.len() > MAX_TRANSCRIPT_IMAGE_BYTES {
+        return Err(format!(
+            "image exceeds the {} byte limit",
+            MAX_TRANSCRIPT_IMAGE_BYTES
+        ));
+    }
+
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_TRANSCRIPT_IMAGE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("cannot read image: {error}"))?;
+    if bytes.len() as u64 > MAX_TRANSCRIPT_IMAGE_BYTES {
+        return Err(format!(
+            "image exceeds the {} byte limit",
+            MAX_TRANSCRIPT_IMAGE_BYTES
+        ));
+    }
+    let mime = image_mime(&bytes)
+        .ok_or_else(|| "image must be a PNG, JPEG, GIF, or WebP file".to_string())?;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    Ok(TranscriptImage {
+        path: path.to_string_lossy().into_owned(),
+        data_url: format!("data:{mime};base64,{encoded}"),
+        size_bytes: metadata.len(),
+    })
+}
+
+fn image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
 }
 
 /// Read an HTML fragment referenced by a `visualize` content marker.
@@ -1653,7 +1746,10 @@ fn to_err<E: std::fmt::Display>(e: E) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{load_visualization, validate_visualization_fragment, CwdPattern};
+    use super::{
+        load_transcript_image, load_visualization, validate_visualization_fragment, CwdPattern,
+        MAX_TRANSCRIPT_IMAGE_BYTES,
+    };
     use std::path::PathBuf;
 
     fn pattern(raw: &str) -> CwdPattern {
@@ -1693,6 +1789,29 @@ mod tests {
         let path = directory.join(name);
         std::fs::write(&path, contents).unwrap();
         (directory, path)
+    }
+
+    #[test]
+    fn transcript_image_loader_accepts_absolute_and_cwd_relative_pngs() {
+        let (directory, path) = visualization_fixture("diagram.png", b"\x89PNG\r\n\x1a\nfixture");
+        let absolute = load_transcript_image(path.to_str().unwrap(), None).unwrap();
+        assert!(absolute.data_url.starts_with("data:image/png;base64,"));
+        let relative = load_transcript_image("diagram.png", directory.to_str()).unwrap();
+        assert_eq!(relative.path, path.to_string_lossy());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn transcript_image_loader_rejects_missing_non_images_and_oversized_files() {
+        let (directory, text_path) = visualization_fixture("notes.txt", b"not an image");
+        assert!(load_transcript_image(text_path.to_str().unwrap(), None).is_err());
+        assert!(load_transcript_image("missing.png", directory.to_str()).is_err());
+
+        let oversized_path = directory.join("large.png");
+        let oversized = std::fs::File::create(&oversized_path).unwrap();
+        oversized.set_len(MAX_TRANSCRIPT_IMAGE_BYTES + 1).unwrap();
+        assert!(load_transcript_image(oversized_path.to_str().unwrap(), None).is_err());
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
@@ -1739,6 +1858,12 @@ mod tests {
         let link = directory.join("linked.html");
         symlink(target, &link).unwrap();
         assert!(load_visualization(&link).is_err());
+
+        let image_target = directory.join("target.png");
+        std::fs::write(&image_target, b"\x89PNG\r\n\x1a\nfixture").unwrap();
+        let image_link = directory.join("linked.png");
+        symlink(image_target, &image_link).unwrap();
+        assert!(load_transcript_image(image_link.to_str().unwrap(), None).is_err());
         std::fs::remove_dir_all(directory).unwrap();
     }
 }

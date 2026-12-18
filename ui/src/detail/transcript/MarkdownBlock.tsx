@@ -1,14 +1,27 @@
-import ReactMarkdown from "react-markdown";
+import { useEffect, useMemo, useRef, useState } from "react";
+import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
 import rehypeKatex from "rehype-katex";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
+import { useQuery } from "@tanstack/react-query";
+import { api } from "../../api/tauri";
 import { C, MONO } from "../../theme";
+import { ImageUnavailable, TranscriptImage } from "./TranscriptImage";
 
 /// Markdown renderer styled to match the panel theme. Used for user /
 /// assistant / compact-summary text blocks; falls back to `<PreBlock>` when
 /// the global toggle is off.
-export function MarkdownBlock({ text, renderTex }: { text: string; renderTex: boolean }) {
+export function MarkdownBlock({
+  text,
+  renderTex,
+  nodeId,
+}: {
+  text: string;
+  renderTex: boolean;
+  nodeId: string;
+}) {
   const source = renderTex ? normalizeTexDelimiters(text) : text;
+  const components = useMemo(() => markdownComponents(nodeId), [nodeId]);
   return (
     <div
       className="math-render"
@@ -23,6 +36,9 @@ export function MarkdownBlock({ text, renderTex }: { text: string; renderTex: bo
         remarkPlugins={renderTex ? [remarkGfm, remarkMath] : [remarkGfm]}
         rehypePlugins={renderTex ? [rehypeKatex] : []}
         components={components}
+        urlTransform={(url) =>
+          url.startsWith("data:image/") ? url : defaultUrlTransform(url)
+        }
       >
         {source}
       </ReactMarkdown>
@@ -100,70 +116,169 @@ export function PreBlock({ text, mono }: { text: string; mono?: boolean }) {
   );
 }
 
-const components = {
-  code(props: any) {
-    const { className, children, ...rest } = props;
-    const inline = !className?.startsWith("language-");
-    if (inline) {
+function markdownComponents(nodeId: string) {
+  return {
+    code(props: any) {
+      const { className, children, ...rest } = props;
+      const inline = !className?.startsWith("language-");
+      if (inline) {
+        return (
+          <code
+            style={{
+              background: C.bgInput,
+              border: `1px solid ${C.border}`,
+              padding: "0 4px",
+              borderRadius: 3,
+              fontSize: 12,
+            }}
+            {...rest}
+          >
+            {children}
+          </code>
+        );
+      }
       return (
-        <code
+        <pre
           style={{
             background: C.bgInput,
             border: `1px solid ${C.border}`,
-            padding: "0 4px",
-            borderRadius: 3,
+            padding: 8,
+            borderRadius: 4,
+            margin: "6px 0",
             fontSize: 12,
+            overflow: "auto",
           }}
-          {...rest}
+        >
+          <code {...rest}>{children}</code>
+        </pre>
+      );
+    },
+    a({ children, href }: any) {
+      return <CopyMarkdownLink href={href}>{children}</CopyMarkdownLink>;
+    },
+    img({ src, alt }: any) {
+      return <MarkdownImage nodeId={nodeId} source={src} alt={alt ?? ""} />;
+    },
+    p({ children }: any) {
+      return <p style={{ margin: "2px 0" }}>{children}</p>;
+    },
+    ul({ children }: any) {
+      return <ul style={{ margin: "2px 0 2px 18px", padding: 0 }}>{children}</ul>;
+    },
+    ol({ children }: any) {
+      return <ol style={{ margin: "2px 0 2px 18px", padding: 0 }}>{children}</ol>;
+    },
+    blockquote({ children }: any) {
+      return (
+        <blockquote
+          style={{
+            borderLeft: `3px solid ${C.border}`,
+            margin: "4px 0",
+            padding: "0 8px",
+            color: "#bcc2d0",
+          }}
         >
           {children}
-        </code>
+        </blockquote>
       );
-    }
+    },
+  };
+}
+
+function CopyMarkdownLink({
+  href,
+  children,
+}: {
+  href?: string;
+  children: React.ReactNode;
+}) {
+  const [copied, setCopied] = useState(false);
+  const resetTimer = useRef<number | null>(null);
+  useEffect(
+    () => () => {
+      if (resetTimer.current !== null) window.clearTimeout(resetTimer.current);
+    },
+    [],
+  );
+
+  return (
+    <a
+      href={href}
+      title={copied ? "Copied URL" : `Copy URL: ${href ?? ""}`}
+      style={{ color: copied ? C.ok : C.link, cursor: "copy" }}
+      onClick={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        if (!href) return;
+        void copyText(href).then(() => {
+          setCopied(true);
+          if (resetTimer.current !== null) window.clearTimeout(resetTimer.current);
+          resetTimer.current = window.setTimeout(() => setCopied(false), 1200);
+        });
+      }}
+    >
+      {children}
+    </a>
+  );
+}
+
+async function copyText(text: string) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return;
+  } catch {
+    const textarea = document.createElement("textarea");
+    textarea.value = text;
+    textarea.style.position = "fixed";
+    textarea.style.opacity = "0";
+    document.body.appendChild(textarea);
+    textarea.select();
+    document.execCommand("copy");
+    textarea.remove();
+  }
+}
+
+function MarkdownImage({
+  nodeId,
+  source,
+  alt,
+}: {
+  nodeId: string;
+  source?: string;
+  alt: string;
+}) {
+  const direct = !!source && isDirectImageSource(source);
+  const query = useQuery({
+    queryKey: ["transcript-image", nodeId, direct ? "direct" : source],
+    queryFn: () => api.getTranscriptImage(nodeId, source!),
+    enabled: !!source && !direct,
+    retry: false,
+    staleTime: Infinity,
+  });
+
+  if (!source) return <ImageUnavailable source="missing image source" />;
+  if (!direct && query.isLoading) {
     return (
-      <pre
-        style={{
-          background: C.bgInput,
-          border: `1px solid ${C.border}`,
-          padding: 8,
-          borderRadius: 4,
-          margin: "6px 0",
-          fontSize: 12,
-          overflow: "auto",
-        }}
-      >
-        <code {...rest}>{children}</code>
-      </pre>
+      <div style={{ margin: "4px 0", color: C.textDim, fontSize: 10 }}>
+        loading image…
+      </div>
     );
-  },
-  a({ children, href }: any) {
-    return (
-      <a href={href} target="_blank" rel="noreferrer" style={{ color: C.link }}>
-        {children}
-      </a>
-    );
-  },
-  p({ children }: any) {
-    return <p style={{ margin: "2px 0" }}>{children}</p>;
-  },
-  ul({ children }: any) {
-    return <ul style={{ margin: "2px 0 2px 18px", padding: 0 }}>{children}</ul>;
-  },
-  ol({ children }: any) {
-    return <ol style={{ margin: "2px 0 2px 18px", padding: 0 }}>{children}</ol>;
-  },
-  blockquote({ children }: any) {
-    return (
-      <blockquote
-        style={{
-          borderLeft: `3px solid ${C.border}`,
-          margin: "4px 0",
-          padding: "0 8px",
-          color: "#bcc2d0",
-        }}
-      >
-        {children}
-      </blockquote>
-    );
-  },
-};
+  }
+  if (!direct && query.error) return <ImageUnavailable source={source} />;
+  const src = direct ? source : query.data?.data_url;
+  if (!src) return null;
+  return (
+    <span style={{ display: "block", margin: "6px 0" }}>
+      <TranscriptImage src={src} alt={alt || source} maxWidth="100%" maxHeight={520} />
+    </span>
+  );
+}
+
+function isDirectImageSource(source: string) {
+  return (
+    source.startsWith("data:image/") ||
+    source.startsWith("https://") ||
+    source.startsWith("http://") ||
+    source.startsWith("blob:")
+  );
+}
