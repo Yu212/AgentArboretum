@@ -7,7 +7,7 @@ import {
   useNodesState,
   useReactFlow,
 } from "@xyflow/react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api, type SessionView, type TreeView } from "../api/tauri";
 import { PlainButton } from "../components/Button";
@@ -42,7 +42,7 @@ export function GraphCanvas({ treeId, sessionId }: Props) {
   const setForkMarkers = useUi((s) => s.setForkMarkers);
   const centerRequestId = useUi((s) => s.centerRequestId);
   const centerOnNodeId = useUi((s) => s.centerOnNodeId);
-  const { setCenter, getViewport } = useReactFlow();
+  const { setCenter, getViewport, viewportInitialized } = useReactFlow();
 
   // Single conditional fetch — tree-level vs session-level view differ in
   // scope but share the {nodes, edges} shape we need for layout.
@@ -150,6 +150,12 @@ export function GraphCanvas({ treeId, sessionId }: Props) {
 
   const [nodes, setNodes, onNodesChange] = useNodesState<GraphRFNode>([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<RFEdge>([]);
+  // The node state intentionally survives a tree/session switch, so it can
+  // briefly contain the preceding view while the new ELK layout is pending.
+  // Record the view whose completed layout was actually centered rather than
+  // treating any non-empty node array as the new view.
+  const laidOutViewRef = useRef<string | null>(null);
+  const centeredViewRef = useRef<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -160,6 +166,7 @@ export function GraphCanvas({ treeId, sessionId }: Props) {
       // the freshly laid-out nodes are installed; otherwise every node is
       // reset to selected=false and the selection effect does not rerun.
       const currentSelection = useUi.getState().selectedNodeId;
+      laidOutViewRef.current = viewKey;
       setNodes(
         laid.nodes.map((node) => ({
           ...node,
@@ -196,7 +203,30 @@ export function GraphCanvas({ treeId, sessionId }: Props) {
     return () => {
       cancelled = true;
     };
-  }, [layoutP, markerRelations, markerSessionIds, sessionId, setNodes, setEdges, setCompressedChains, setForkMarkers]);
+  }, [
+    layoutP,
+    viewKey,
+    markerRelations,
+    markerSessionIds,
+    sessionId,
+    setNodes,
+    setEdges,
+    setCompressedChains,
+    setForkMarkers,
+  ]);
+
+  // Center only after the nodes installed above are known to belong to the
+  // current view and React Flow's viewport is mounted. This prevents a tree
+  // switch from consuming the one-shot center request with the preceding
+  // tree's still-populated node state.
+  useEffect(() => {
+    if (!viewportInitialized) return;
+    if (laidOutViewRef.current !== viewKey) return;
+    if (centeredViewRef.current === viewKey || nodes.length === 0) return;
+    const { cx, cy } = centroid(nodes);
+    setCenter(cx, cy, { zoom: getViewport().zoom, duration: 0 });
+    centeredViewRef.current = viewKey;
+  }, [viewKey, nodes, viewportInitialized, setCenter, getViewport]);
 
   // Highlight selected node — no panning, just style.
   useEffect(() => {
@@ -334,21 +364,6 @@ export function GraphCanvas({ treeId, sessionId }: Props) {
     window.addEventListener("keydown", handler, true);
     return () => window.removeEventListener("keydown", handler, true);
   }, [view, selectedNodeId, nodes, getViewport, setCenter, selectNode]);
-
-  // On view switch (tree → session or different tree) snap to the new
-  // centroid keeping the user's current zoom. Watcher-driven node updates
-  // within the same view do not move the viewport.
-  const [pendingCenterFor, setPendingCenterFor] = useState<string | null>(viewKey);
-  useEffect(() => {
-    setPendingCenterFor(viewKey);
-  }, [viewKey]);
-  useEffect(() => {
-    if (!pendingCenterFor) return;
-    if (nodes.length === 0) return;
-    const { cx, cy } = centroid(nodes);
-    setCenter(cx, cy, { zoom: getViewport().zoom, duration: 0 });
-    setPendingCenterFor(null);
-  }, [pendingCenterFor, nodes, setCenter, getViewport]);
 
   if (viewQ.error) {
     return (
