@@ -4,7 +4,7 @@
 export const NODE_W = 350;
 export const NODE_H = 156;
 /// Compact / rollback markers render as small circles instead of full nodes.
-export const MARKER_SIZE = 32;
+export const MARKER_SIZE = 48;
 /// Compressed-chain placeholders are small horizontal pills.
 export const CHAIN_W = 180;
 export const CHAIN_H = 36;

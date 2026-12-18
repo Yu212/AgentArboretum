@@ -1,7 +1,6 @@
 import {
   Background,
   type Edge as RFEdge,
-  MiniMap,
   ReactFlow,
   useEdgesState,
   useNodesState,
@@ -15,6 +14,7 @@ import { C } from "../theme";
 import { isEditable } from "../utils/dom";
 import { useUi } from "../state/store";
 import { nodeDims } from "./constants";
+import { GraphMiniMap } from "./GraphMiniMap";
 import {
   centroid,
   chainHiddenIds,
@@ -407,7 +407,7 @@ export function GraphCanvas({ treeId, sessionId }: Props) {
         zoomOnPinch
       >
         <Background color="#1c2030" />
-        <MiniMap pannable zoomable maskColor="rgba(0,0,0,0.6)" />
+        <GraphMiniMap nodes={nodes} />
       </ReactFlow>
       <PlainButton
         onClick={() => setCompressLinear(!compressLinear)}

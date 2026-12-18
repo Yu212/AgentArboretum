@@ -182,13 +182,7 @@ function MarkerNodeRenderer({ data }: NodeProps<GraphRFNode>) {
   const n = data.node;
   const isCompact = n.kind === "compact_boundary";
   const isFork = n.kind === "fork_marker";
-  const color = isFork
-    ? n.is_sidechain
-      ? C.side.fg
-      : C.compact.fg
-    : isCompact
-      ? C.compact.fg
-      : C.rollback.fg;
+  const color = isFork || isCompact ? C.compact.fg : C.rollback.fg;
   return (
     <div
       style={{
@@ -218,7 +212,7 @@ function MarkerNodeRenderer({ data }: NodeProps<GraphRFNode>) {
 
 function ForkIcon({ color, outgoing }: { color: string; outgoing: boolean }) {
   return (
-    <svg width="15" height="15" viewBox="0 0 16 16" style={{ display: "block" }}>
+    <svg width="22.5" height="22.5" viewBox="0 0 16 16" style={{ display: "block" }}>
       <path
         d={outgoing ? "M3 3v4c0 3 2 3 5 3h4M9 7l3 3-3 3" : "M13 3v4c0 3-2 3-5 3H4m3-3-3 3 3 3"}
         stroke={color}
@@ -273,7 +267,7 @@ function MarkerIcon({
 }) {
   if (kind === "compact") {
     return (
-      <svg width="14" height="14" viewBox="0 0 14 14" style={{ display: "block" }}>
+      <svg width="21" height="21" viewBox="0 0 14 14" style={{ display: "block" }}>
         <rect x="2.5" y="3" width="9" height="1.6" rx="0.6" fill={color} />
         <rect x="2.5" y="6.2" width="9" height="1.6" rx="0.6" fill={color} />
         <rect x="2.5" y="9.4" width="9" height="1.6" rx="0.6" fill={color} />
@@ -284,7 +278,7 @@ function MarkerIcon({
   // Lucide's rotate-ccw, with just a Γ-shaped arrowhead — no extra tail
   // line between the arc and the arrowhead.
   return (
-    <svg width="14" height="14" viewBox="0 0 24 24" style={{ display: "block" }}>
+    <svg width="21" height="21" viewBox="0 0 24 24" style={{ display: "block" }}>
       <path
         d="M 8 5 A 8 8 0 1 0 16 5 M 16 10 V 5 H 21"
         stroke={color}
