@@ -136,11 +136,18 @@ export function DetailPanel() {
     return (
       <div style={paneColScroll}>
         <h3 style={railH}>SESSION</h3>
-        <div style={{ fontSize: 14, lineHeight: 1.4 }}>{s.title}</div>
+        <CollapsiblePrompt key={`session-title:${s.session_id}`} text={s.title} />
         <KV k="provider" v={s.provider} />
         <KV k="cwd" v={s.cwd ?? "—"} mono />
         <KV k="nodes" v={String(s.node_count)} />
-        {s.last_prompt && <KV k="last prompt" v={s.last_prompt} />}
+        {s.last_prompt && (
+          <CollapsiblePrompt
+            key={`last-prompt:${s.session_id}`}
+            label="last prompt"
+            text={s.last_prompt}
+            fontSize={12}
+          />
+        )}
         {lives.length > 0 && (
           <ResumePointLinks
             entries={lives}
@@ -208,7 +215,7 @@ export function DetailPanel() {
   return (
     <div style={paneColScroll}>
       <h3 style={railH}>TREE</h3>
-      <div style={{ fontSize: 14, lineHeight: 1.4 }}>{tree.title}</div>
+      <CollapsiblePrompt key={`tree-title:${tree.tree_id}`} text={tree.title} />
       <KV
         k="sessions"
         v={`${mainSessions}${sideSessions > 0 ? ` + ${sideSessions} side` : ""}`}
@@ -443,6 +450,72 @@ function KV({ k, v, mono }: { k: string; v: string; mono?: boolean }) {
       >
         {v}
       </div>
+    </div>
+  );
+}
+
+function CollapsiblePrompt({
+  text,
+  label,
+  fontSize = 14,
+}: {
+  text: string;
+  label?: string;
+  fontSize?: number;
+}) {
+  const [expanded, setExpanded] = useState(false);
+
+  return (
+    <div>
+      {label && <div style={kvLabel}>{label}</div>}
+      <PlainButton
+        onClick={() => setExpanded((value) => !value)}
+        style={{
+          width: "100%",
+          minWidth: 0,
+          padding: 0,
+          border: 0,
+          background: "transparent",
+          color: C.text,
+          cursor: "pointer",
+          display: "flex",
+          alignItems: "flex-start",
+          gap: 6,
+          textAlign: "left",
+        }}
+      >
+        <span
+          style={{
+            flex: 1,
+            minWidth: 0,
+            fontSize,
+            lineHeight: 1.4,
+            whiteSpace: "pre-wrap",
+            overflowWrap: "anywhere",
+            ...(expanded
+              ? { display: "block" }
+              : {
+                  display: "-webkit-box",
+                  WebkitBoxOrient: "vertical",
+                  WebkitLineClamp: 3,
+                  overflow: "hidden",
+                }),
+          }}
+        >
+          {text}
+        </span>
+        <span
+          aria-hidden
+          style={{
+            flex: "0 0 auto",
+            color: C.textDimmer,
+            fontSize: 9,
+            lineHeight: `${fontSize * 1.4}px`,
+          }}
+        >
+          {expanded ? "▲" : "▼"}
+        </span>
+      </PlainButton>
     </div>
   );
 }
