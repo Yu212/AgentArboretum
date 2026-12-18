@@ -18,6 +18,34 @@ export type PinnedTarget =
   | { kind: "tree"; treeId: string }
   | { kind: "session"; treeId: string; sessionId: string };
 
+export interface TreeListCursor {
+  section: "pinned" | "main";
+  rowKey: string;
+  /// The top-level pin that owns this row. Child sessions under an expanded
+  /// tree pin carry the tree pin's key so removing it can move focus safely.
+  ownerPinKey?: string;
+}
+
+export function pinnedTargetKey(target: PinnedTarget): string {
+  return target.kind === "tree" ? `tree:${target.treeId}` : `session:${target.sessionId}`;
+}
+
+export function mainTreeRowKey(treeId: string): string {
+  return `main:tree:${treeId}`;
+}
+
+export function mainSessionRowKey(treeId: string, sessionId: string): string {
+  return `main:session:${treeId}:${sessionId}`;
+}
+
+export function pinnedTargetRowKey(target: PinnedTarget): string {
+  return `pinned:target:${pinnedTargetKey(target)}`;
+}
+
+export function pinnedTreeSessionRowKey(treeId: string, sessionId: string): string {
+  return `pinned:tree:${treeId}:session:${sessionId}`;
+}
+
 const PREFS_KEY = "agent-arboretum:list-prefs";
 const PINS_KEY = "agent-arboretum:pins-v1";
 
@@ -46,10 +74,6 @@ function saveListPrefs(cwdPattern: string, treeListGrouping: TreeListGrouping) {
 }
 
 const initialListPrefs = loadListPrefs();
-
-function pinnedTargetKey(target: PinnedTarget): string {
-  return target.kind === "tree" ? `tree:${target.treeId}` : `session:${target.sessionId}`;
-}
 
 function loadPinnedTargets(): PinnedTarget[] {
   try {
@@ -96,7 +120,9 @@ interface UiState {
   cwdPattern: string;
   treeListGrouping: TreeListGrouping;
   expandedTreeIds: string[];
+  expandedPinnedTreeIds: string[];
   pinnedTargets: PinnedTarget[];
+  treeListCursor: TreeListCursor | null;
 
   /// Three-level focus.
   ///   selectedTreeId    null = nothing picked
@@ -141,6 +167,7 @@ interface UiState {
   setCwdPattern: (pattern: string) => void;
   setTreeListGrouping: (grouping: TreeListGrouping) => void;
   toggleTreeExpanded: (treeId: string) => void;
+  togglePinnedTreeExpanded: (treeId: string) => void;
   togglePinnedTarget: (target: PinnedTarget) => void;
   setSearchQuery: (q: string) => void;
   setSearchScope: (s: SearchScope) => void;
@@ -155,6 +182,14 @@ interface UiState {
   selectTree: (treeId: string | null) => void;
   /// Pick a session within the current tree. Clears node focus.
   selectSession: (sessionId: string | null) => void;
+  /// Pick a concrete occurrence in the left rail. The graph selection and
+  /// list cursor change atomically so duplicate pinned/main rows do not both
+  /// appear active.
+  selectTreeListRow: (
+    treeId: string,
+    sessionId: string | null,
+    cursor: TreeListCursor,
+  ) => void;
   /// Pick a node within the current session.
   selectNode: (nodeId: string | null) => void;
 
@@ -170,7 +205,9 @@ export const useUi = create<UiState>((set, get) => ({
   cwdPattern: initialListPrefs.cwdPattern,
   treeListGrouping: initialListPrefs.treeListGrouping,
   expandedTreeIds: [],
+  expandedPinnedTreeIds: [],
   pinnedTargets: initialPinnedTargets,
+  treeListCursor: null,
 
   selectedTreeId: null,
   selectedSessionId: null,
@@ -198,11 +235,55 @@ export const useUi = create<UiState>((set, get) => ({
     set({ treeListGrouping });
   },
   toggleTreeExpanded: (treeId) =>
-    set((state) => ({
-      expandedTreeIds: state.expandedTreeIds.includes(treeId)
-        ? state.expandedTreeIds.filter((id) => id !== treeId)
-        : [...state.expandedTreeIds, treeId],
-    })),
+    set((state) => {
+      const collapsing = state.expandedTreeIds.includes(treeId);
+      const hidingActiveChild =
+        collapsing &&
+        state.treeListCursor?.section === "main" &&
+        state.treeListCursor.rowKey.startsWith(`main:session:${treeId}:`);
+      return {
+        expandedTreeIds: collapsing
+          ? state.expandedTreeIds.filter((id) => id !== treeId)
+          : [...state.expandedTreeIds, treeId],
+        ...(hidingActiveChild
+          ? {
+              selectedTreeId: treeId,
+              selectedSessionId: null,
+              selectedNodeId: null,
+              treeListCursor: {
+                section: "main" as const,
+                rowKey: mainTreeRowKey(treeId),
+              },
+            }
+          : {}),
+      };
+    }),
+  togglePinnedTreeExpanded: (treeId) =>
+    set((state) => {
+      const collapsing = state.expandedPinnedTreeIds.includes(treeId);
+      const ownerPinKey = pinnedTargetKey({ kind: "tree", treeId });
+      const hidingActiveChild =
+        collapsing &&
+        state.treeListCursor?.section === "pinned" &&
+        state.treeListCursor.rowKey.startsWith(`pinned:tree:${treeId}:session:`);
+      return {
+        expandedPinnedTreeIds: collapsing
+          ? state.expandedPinnedTreeIds.filter((id) => id !== treeId)
+          : [...state.expandedPinnedTreeIds, treeId],
+        ...(hidingActiveChild
+          ? {
+              selectedTreeId: treeId,
+              selectedSessionId: null,
+              selectedNodeId: null,
+              treeListCursor: {
+                section: "pinned" as const,
+                rowKey: pinnedTargetRowKey({ kind: "tree", treeId }),
+                ownerPinKey,
+              },
+            }
+          : {}),
+      };
+    }),
   togglePinnedTarget: (target) =>
     set((state) => {
       const key = pinnedTargetKey(target);
@@ -211,7 +292,32 @@ export const useUi = create<UiState>((set, get) => ({
         ? state.pinnedTargets.filter((item) => pinnedTargetKey(item) !== key)
         : [target, ...state.pinnedTargets];
       savePinnedTargets(pinnedTargets);
-      return { pinnedTargets };
+      const cursorWasRemoved =
+        exists &&
+        state.treeListCursor?.section === "pinned" &&
+        state.treeListCursor.ownerPinKey === key;
+      const fallbackCursor = state.selectedTreeId
+        ? {
+            section: "main" as const,
+            rowKey: state.selectedSessionId
+              ? mainSessionRowKey(state.selectedTreeId, state.selectedSessionId)
+              : mainTreeRowKey(state.selectedTreeId),
+          }
+        : null;
+      return {
+        pinnedTargets,
+        expandedTreeIds:
+          cursorWasRemoved && state.selectedTreeId && state.selectedSessionId
+            ? state.expandedTreeIds.includes(state.selectedTreeId)
+              ? state.expandedTreeIds
+              : [...state.expandedTreeIds, state.selectedTreeId]
+            : state.expandedTreeIds,
+        expandedPinnedTreeIds:
+          exists && target.kind === "tree"
+            ? state.expandedPinnedTreeIds.filter((id) => id !== target.treeId)
+            : state.expandedPinnedTreeIds,
+        treeListCursor: cursorWasRemoved ? fallbackCursor : state.treeListCursor,
+      };
     }),
   setSearchQuery: (q) => set({ searchQuery: q }),
   setSearchScope: (s) => set({ searchScope: s }),
@@ -234,16 +340,34 @@ export const useUi = create<UiState>((set, get) => ({
       selectedTreeId: treeId,
       selectedSessionId: null,
       selectedNodeId: null,
+      treeListCursor: treeId
+        ? { section: "main", rowKey: mainTreeRowKey(treeId) }
+        : null,
     }),
   selectSession: (sessionId) =>
     set((state) => ({
       selectedSessionId: sessionId,
       selectedNodeId: null,
+      treeListCursor: state.selectedTreeId
+        ? {
+            section: "main",
+            rowKey: sessionId
+              ? mainSessionRowKey(state.selectedTreeId, sessionId)
+              : mainTreeRowKey(state.selectedTreeId),
+          }
+        : null,
       expandedTreeIds:
         sessionId && state.selectedTreeId && !state.expandedTreeIds.includes(state.selectedTreeId)
           ? [...state.expandedTreeIds, state.selectedTreeId]
           : state.expandedTreeIds,
     })),
+  selectTreeListRow: (treeId, sessionId, treeListCursor) =>
+    set({
+      selectedTreeId: treeId,
+      selectedSessionId: sessionId,
+      selectedNodeId: null,
+      treeListCursor,
+    }),
   selectNode: (nodeId) => set({ selectedNodeId: nodeId }),
 
   focusNode: (treeId, sessionId, nodeId) =>
@@ -253,6 +377,10 @@ export const useUi = create<UiState>((set, get) => ({
       selectedNodeId: nodeId,
       centerOnNodeId: nodeId,
       centerRequestId: get().centerRequestId + 1,
+      treeListCursor: {
+        section: "main",
+        rowKey: mainSessionRowKey(treeId, sessionId),
+      },
       expandedTreeIds: state.expandedTreeIds.includes(treeId)
         ? state.expandedTreeIds
         : [...state.expandedTreeIds, treeId],
@@ -262,6 +390,10 @@ export const useUi = create<UiState>((set, get) => ({
       selectedTreeId: treeId,
       selectedSessionId: sessionId,
       selectedNodeId: null,
+      treeListCursor: {
+        section: "main",
+        rowKey: mainSessionRowKey(treeId, sessionId),
+      },
       expandedTreeIds: state.expandedTreeIds.includes(treeId)
         ? state.expandedTreeIds
         : [...state.expandedTreeIds, treeId],
@@ -273,6 +405,10 @@ export const useUi = create<UiState>((set, get) => ({
       selectedNodeId: markerId,
       centerOnNodeId: markerId,
       centerRequestId: get().centerRequestId + 1,
+      treeListCursor: {
+        section: "main",
+        rowKey: mainSessionRowKey(treeId, sessionId),
+      },
       expandedTreeIds: state.expandedTreeIds.includes(treeId)
         ? state.expandedTreeIds
         : [...state.expandedTreeIds, treeId],

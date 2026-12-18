@@ -5,11 +5,20 @@ import { PlainButton } from "../components/Button";
 import { Hint } from "../components/Hint";
 import { ProviderDot } from "../components/ProviderDot";
 import { SearchPanel } from "../search/SearchPanel";
-import { type PinnedTarget, useUi } from "../state/store";
+import {
+  mainSessionRowKey,
+  mainTreeRowKey,
+  type PinnedTarget,
+  pinnedTargetKey,
+  pinnedTargetRowKey,
+  pinnedTreeSessionRowKey,
+  useUi,
+} from "../state/store";
 import { C, MONO, providerColor } from "../theme";
 import { compactPath } from "../utils/pathFilter";
 import { relTime } from "../utils/time";
 import { owningMainSessionId, sideDescendantIds } from "../utils/sessionGrouping";
+import { treeCanExpand, visibleTreeSessions } from "../utils/treeListRows";
 
 interface Props {
   filter: TreeFilter;
@@ -21,21 +30,20 @@ interface DirectoryGroup {
   latest: number;
 }
 
-function pinKey(target: PinnedTarget): string {
-  return target.kind === "tree" ? `tree:${target.treeId}` : `session:${target.sessionId}`;
-}
-
 export function TreeList({ filter }: Props) {
   const searchQuery = useUi((s) => s.searchQuery);
   const selectedTreeId = useUi((s) => s.selectedTreeId);
   const selectedSessionId = useUi((s) => s.selectedSessionId);
   const grouping = useUi((s) => s.treeListGrouping);
   const expandedTreeIds = useUi((s) => s.expandedTreeIds);
+  const expandedPinnedTreeIds = useUi((s) => s.expandedPinnedTreeIds);
   const pinnedTargets = useUi((s) => s.pinnedTargets);
+  const treeListCursor = useUi((s) => s.treeListCursor);
   const selectTree = useUi((s) => s.selectTree);
   const selectSession = useUi((s) => s.selectSession);
-  const focusSession = useUi((s) => s.focusSession);
+  const selectTreeListRow = useUi((s) => s.selectTreeListRow);
   const toggleTreeExpanded = useUi((s) => s.toggleTreeExpanded);
+  const togglePinnedTreeExpanded = useUi((s) => s.togglePinnedTreeExpanded);
   const togglePinnedTarget = useUi((s) => s.togglePinnedTarget);
 
   const treesQ = useQuery({
@@ -62,7 +70,7 @@ export function TreeList({ filter }: Props) {
     [pinnedTreesQ.data],
   );
   const pinnedKeys = useMemo(
-    () => new Set(pinnedTargets.map(pinKey)),
+    () => new Set(pinnedTargets.map(pinnedTargetKey)),
     [pinnedTargets],
   );
 
@@ -119,24 +127,104 @@ export function TreeList({ filter }: Props) {
                   target.kind === "session"
                     ? tree?.sessions.find((item) => item.session_id === target.sessionId)
                     : undefined;
+                const ownerPinKey = pinnedTargetKey(target);
+                const rowKey = pinnedTargetRowKey(target);
+                const expanded =
+                  target.kind === "tree" && expandedPinnedTreeIds.includes(target.treeId);
                 return (
-                  <PinnedRow
-                    key={pinKey(target)}
-                    target={target}
-                    tree={tree}
-                    session={session}
-                    selected={
-                      target.kind === "tree"
-                        ? selectedTreeId === target.treeId && !selectedSessionId
-                        : selectedSessionId === target.sessionId
-                    }
-                    onSelect={() => {
-                      if (!tree) return;
-                      if (target.kind === "tree") selectTree(target.treeId);
-                      else if (session) focusSession(target.treeId, target.sessionId);
-                    }}
-                    onUnpin={() => togglePinnedTarget(target)}
-                  />
+                  <div key={ownerPinKey} style={{ marginBottom: 2 }}>
+                    <PinnedRow
+                      target={target}
+                      tree={tree}
+                      session={session}
+                      selected={treeListCursor?.rowKey === rowKey}
+                      expanded={expanded}
+                      canExpand={target.kind === "tree" && !!tree && treeCanExpand(tree)}
+                      onToggle={() => togglePinnedTreeExpanded(target.treeId)}
+                      onSelect={() => {
+                        if (!tree || (target.kind === "session" && !session)) return;
+                        selectTreeListRow(
+                          target.treeId,
+                          target.kind === "session" ? target.sessionId : null,
+                          {
+                            section: "pinned",
+                            rowKey,
+                            ownerPinKey,
+                          },
+                        );
+                      }}
+                      onUnpin={() => togglePinnedTarget(target)}
+                    />
+                    {target.kind === "tree" && tree && expanded && treeCanExpand(tree) && (
+                      <div
+                        style={{
+                          marginLeft: 8,
+                          paddingLeft: 3,
+                          borderLeft: `1px solid ${C.border}`,
+                        }}
+                      >
+                        {visibleTreeSessions(tree).map((childSession) => {
+                          const childRowKey = pinnedTreeSessionRowKey(
+                            target.treeId,
+                            childSession.session_id,
+                          );
+                          const sideIds = sideDescendantIds(
+                            tree.sessions,
+                            childSession.session_id,
+                          );
+                          const groupedIds = [childSession.session_id, ...sideIds];
+                          return (
+                            <SessionRow
+                              key={childSession.session_id}
+                              session={childSession}
+                              groupedSideCount={sideIds.length}
+                              groupedNodeCount={groupedIds
+                                .map(
+                                  (id) =>
+                                    tree.sessions.find(
+                                      (candidate) => candidate.session_id === id,
+                                    )?.node_count ?? 0,
+                                )
+                                .reduce((sum, count) => sum + count, 0)}
+                              groupedLastTs={
+                                groupedIds
+                                  .map(
+                                    (id) =>
+                                      tree.sessions.find(
+                                        (candidate) => candidate.session_id === id,
+                                      )?.last_ts ?? 0,
+                                  )
+                                  .reduce(
+                                    (latest, timestamp) => Math.max(latest, timestamp),
+                                    0,
+                                  ) || null
+                              }
+                              pinned={pinnedKeys.has(`session:${childSession.session_id}`)}
+                              selected={treeListCursor?.rowKey === childRowKey}
+                              onSelect={() =>
+                                selectTreeListRow(
+                                  target.treeId,
+                                  childSession.session_id,
+                                  {
+                                    section: "pinned",
+                                    rowKey: childRowKey,
+                                    ownerPinKey,
+                                  },
+                                )
+                              }
+                              onTogglePin={() =>
+                                togglePinnedTarget({
+                                  kind: "session",
+                                  treeId: target.treeId,
+                                  sessionId: childSession.session_id,
+                                })
+                              }
+                            />
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
                 );
               })}
           </section>
@@ -163,8 +251,9 @@ export function TreeList({ filter }: Props) {
                     pinned={pinnedKeys.has(`tree:${tree.tree_id}`)}
                     pinnedSessionIds={pinnedKeys}
                     expanded={expandedTreeIds.includes(tree.tree_id)}
-                    selectedTreeId={selectedTreeId}
-                    selectedSessionId={selectedSessionId}
+                    activeRowKey={
+                      treeListCursor?.section === "main" ? treeListCursor.rowKey : null
+                    }
                     onToggle={() => toggleTreeExpanded(tree.tree_id)}
                     onTogglePin={() =>
                       togglePinnedTarget({ kind: "tree", treeId: tree.tree_id })
@@ -192,8 +281,9 @@ export function TreeList({ filter }: Props) {
                           pinned={pinnedKeys.has(`tree:${tree.tree_id}`)}
                           pinnedSessionIds={pinnedKeys}
                           expanded={expandedTreeIds.includes(tree.tree_id)}
-                          selectedTreeId={selectedTreeId}
-                          selectedSessionId={selectedSessionId}
+                          activeRowKey={
+                            treeListCursor?.section === "main" ? treeListCursor.rowKey : null
+                          }
                           onToggle={() => toggleTreeExpanded(tree.tree_id)}
                           onTogglePin={() =>
                             togglePinnedTarget({ kind: "tree", treeId: tree.tree_id })
@@ -273,6 +363,9 @@ function PinnedRow({
   tree,
   session,
   selected,
+  expanded,
+  canExpand,
+  onToggle,
   onSelect,
   onUnpin,
 }: {
@@ -280,6 +373,9 @@ function PinnedRow({
   tree: TreeSummary | undefined;
   session: SessionSummary | undefined;
   selected: boolean;
+  expanded: boolean;
+  canExpand: boolean;
+  onToggle: () => void;
   onSelect: () => void;
   onUnpin: () => void;
 }) {
@@ -319,7 +415,32 @@ function PinnedRow({
       }}
     >
       <span style={{ width: "100%", display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-        {tree ? <ProviderDot provider={tree.provider} /> : <span style={{ width: 7 }} />}
+        {tree && target.kind === "tree" && canExpand ? (
+          <span
+            title={expanded ? "hide sessions" : "show sessions"}
+            onClick={(event) => {
+              event.stopPropagation();
+              onToggle();
+            }}
+            style={{
+              width: 8,
+              flexShrink: 0,
+              color: providerColor(tree.provider),
+              cursor: "pointer",
+              fontSize: 10,
+              lineHeight: 1,
+              display: "inline-flex",
+              alignItems: "center",
+              justifyContent: "center",
+            }}
+          >
+            {expanded ? "▼" : "▶"}
+          </span>
+        ) : tree ? (
+          <ProviderDot provider={tree.provider} />
+        ) : (
+          <span style={{ width: 7 }} />
+        )}
         <span style={{ ...ellipsisFlex, fontSize: 12, lineHeight: 1.25 }}>
           {title ?? (target.kind === "tree" ? target.treeId : target.sessionId)}
         </span>
@@ -375,8 +496,7 @@ function TreeRow({
   pinned,
   pinnedSessionIds,
   expanded,
-  selectedTreeId,
-  selectedSessionId,
+  activeRowKey,
   onToggle,
   onTogglePin,
   onToggleSessionPin,
@@ -388,8 +508,7 @@ function TreeRow({
   pinned: boolean;
   pinnedSessionIds: Set<string>;
   expanded: boolean;
-  selectedTreeId: string | null;
-  selectedSessionId: string | null;
+  activeRowKey: string | null;
   onToggle: () => void;
   onTogglePin: () => void;
   onToggleSessionPin: (sessionId: string) => void;
@@ -399,10 +518,9 @@ function TreeRow({
   const visibleSessions = tree.sessions.filter(
     (session) => session.thread_source !== "tui_side_chat",
   );
-  const isThisTreeInFocus = selectedTreeId === tree.tree_id;
   const canExpand = tree.sessions.length > 1;
   const showSessions = canExpand && expanded;
-  const treeRowActive = isThisTreeInFocus && !selectedSessionId;
+  const treeRowActive = activeRowKey === mainTreeRowKey(tree.tree_id);
   const activity = tree.latest_activity_ts ? relTime(tree.latest_activity_ts) : "unknown time";
   const visibleNodeCount = tree.node_count;
 
@@ -487,7 +605,7 @@ function TreeRow({
                 .map((id) => tree.sessions.find((candidate) => candidate.session_id === id)?.last_ts ?? 0)
                 .reduce((latest, timestamp) => Math.max(latest, timestamp), 0) || null}
               pinned={pinnedSessionIds.has(`session:${session.session_id}`)}
-              selected={selectedSessionId === session.session_id}
+              selected={activeRowKey === mainSessionRowKey(tree.tree_id, session.session_id)}
               onSelect={onSelectSession}
               onTogglePin={() => onToggleSessionPin(session.session_id)}
             />
