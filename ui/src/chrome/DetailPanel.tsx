@@ -325,24 +325,32 @@ function ResumePointCard({
   };
   return (
     <div
+      role="button"
+      tabIndex={-1}
+      title="jump to resume point"
+      onClick={onJump}
+      onKeyDown={(event) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          onJump();
+        }
+      }}
       style={{
         background: "#173225",
         border: `1px solid ${C.ok}55`,
         borderLeft: `3px solid ${C.ok}`,
         borderRadius: 4,
         overflow: "hidden",
+        cursor: "pointer",
       }}
     >
-      <PlainButton
-        onClick={onJump}
-        title="jump to resume point"
+      <div
         style={{
           width: "100%",
+          boxSizing: "border-box",
           background: "transparent",
           color: C.text,
-          border: 0,
           padding: "4px 8px 3px",
-          cursor: "pointer",
           textAlign: "left",
           display: "flex",
           flexDirection: "column",
@@ -360,7 +368,7 @@ function ResumePointCard({
         >
           {node.label}
         </div>
-      </PlainButton>
+      </div>
       <div
         style={{
           width: "100%",
@@ -388,8 +396,12 @@ function ResumePointCard({
           tabIndex={0}
           aria-label="Copy resume ID"
           title={copied ? "Copied" : "Click to copy resume ID"}
-          onClick={copyId}
+          onClick={(event) => {
+            event.stopPropagation();
+            void copyId();
+          }}
           onKeyDown={(event) => {
+            event.stopPropagation();
             if (event.key === "Enter" || event.key === " ") {
               event.preventDefault();
               void copyId();
