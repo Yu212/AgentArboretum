@@ -86,6 +86,8 @@ export interface NodeView {
   interrupted: boolean;
   is_live: boolean;
   started_at: number | null;
+  model: string | null;
+  effort: string | null;
   tools: [string, number][];
   usage: TokenUsage | null;
   session_id: string;

@@ -143,6 +143,8 @@ pub fn parse_agy_file(path: &Path) -> Result<AgyParseOutput> {
             started_at: turn.user.ts_ms,
             ended_at,
             cwd: cwd.clone(),
+            model: None,
+            effort: None,
             is_sidechain: false,
             interrupted: false,
             is_live: seq + 1 == turns.len(),

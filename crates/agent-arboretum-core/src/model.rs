@@ -141,6 +141,11 @@ pub struct Node {
     pub started_at: i64,
     pub ended_at: i64,
     pub cwd: Option<String>,
+    /// Model and reasoning effort active for this specific turn. These are
+    /// snapshots rather than session-level values so model switches remain
+    /// visible in the graph history.
+    pub model: Option<String>,
+    pub effort: Option<String>,
     pub is_sidechain: bool,
     /// One of this turn's tool calls was cancelled mid-flight (user hit Esc).
     /// Surfaces on the node so you can tell apart "no reply yet" from

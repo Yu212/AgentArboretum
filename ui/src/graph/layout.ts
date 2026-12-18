@@ -193,6 +193,8 @@ function addForkMarkers(
       interrupted: false,
       is_live: false,
       started_at: endpoint.started_at,
+      model: null,
+      effort: null,
       tools: [],
       usage: null,
       session_id: sessionId,
@@ -322,6 +324,8 @@ function compressLinearChains(
       // Carry the chain head's start time so the placeholder sorts into the
       // same divergence-time order as a regular node would.
       started_at: first.started_at,
+      model: null,
+      effort: null,
       tools: [[blob, c.ids.length]],
       usage: null,
       session_id: c.sessionId,

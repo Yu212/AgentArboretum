@@ -10,7 +10,7 @@ use std::str::FromStr;
 // Increment whenever parser semantics require unchanged JSONL files to be
 // rebuilt. Version 11 keeps compaction inside a running Codex task even when
 // the retained assistant message itself is marked complete.
-const INDEX_FORMAT_VERSION: &str = "11";
+const INDEX_FORMAT_VERSION: &str = "13";
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS cache_metadata (
@@ -64,6 +64,8 @@ CREATE TABLE IF NOT EXISTS nodes (
   started_at        INTEGER,
   ended_at          INTEGER,
   cwd               TEXT,
+  model             TEXT,
+  effort            TEXT,
   is_sidechain      INTEGER NOT NULL,
   interrupted       INTEGER NOT NULL DEFAULT 0,
   is_live           INTEGER NOT NULL DEFAULT 0,
@@ -221,6 +223,8 @@ pub struct NodeRow {
     pub interrupted: bool,
     pub is_live: bool,
     pub started_at: Option<i64>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
     pub tool_summary_json: Option<String>,
     pub token_usage_json: Option<String>,
     pub user_prompt: Option<String>,
@@ -287,6 +291,8 @@ impl Store {
             ("sessions", "time_to_first_token_ms", "INTEGER"),
             ("sessions", "last_agent_message", "TEXT"),
             ("nodes", "cwd", "TEXT"),
+            ("nodes", "model", "TEXT"),
+            ("nodes", "effort", "TEXT"),
         ] {
             migrated |= self.ensure_column(table, column, definition).await?;
         }
@@ -532,10 +538,10 @@ ON CONFLICT(session_id) DO UPDATE SET
             sqlx::query(
                 r#"
 INSERT INTO nodes(id, session_id, seq, parent_id, kind, title, user_prompt,
-                  started_at, ended_at, cwd, is_sidechain, interrupted, is_live,
+                  started_at, ended_at, cwd, model, effort, is_sidechain, interrupted, is_live,
                   file_path, byte_start, byte_end, tool_summary_json,
                   token_usage_json, searchable_text)
-VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
 ON CONFLICT(id) DO UPDATE SET
   parent_id        = excluded.parent_id,
   kind             = excluded.kind,
@@ -544,6 +550,8 @@ ON CONFLICT(id) DO UPDATE SET
   started_at       = excluded.started_at,
   ended_at         = excluded.ended_at,
   cwd              = excluded.cwd,
+  model            = excluded.model,
+  effort           = excluded.effort,
   is_sidechain     = excluded.is_sidechain,
   interrupted      = excluded.interrupted,
   is_live = excluded.is_live,
@@ -565,6 +573,8 @@ ON CONFLICT(id) DO UPDATE SET
             .bind(n.started_at)
             .bind(n.ended_at)
             .bind(&n.cwd)
+            .bind(&n.model)
+            .bind(&n.effort)
             .bind(n.is_sidechain as i64)
             .bind(n.interrupted as i64)
             .bind(n.is_live as i64)
@@ -903,7 +913,7 @@ ON CONFLICT(from_id, to_id, kind) DO UPDATE SET
     pub async fn session_nodes(&self, session_id: &str) -> Result<Vec<NodeRow>> {
         let rows = sqlx::query(
             "SELECT id, seq, parent_id, kind, title, is_sidechain, interrupted, \
-                    is_live, started_at, tool_summary_json, token_usage_json, user_prompt \
+                    is_live, started_at, model, effort, tool_summary_json, token_usage_json, user_prompt \
              FROM nodes WHERE session_id = ?1 ORDER BY seq ASC",
         )
         .bind(session_id)
@@ -921,9 +931,11 @@ ON CONFLICT(from_id, to_id, kind) DO UPDATE SET
                 interrupted: r.get::<i64, _>(6) != 0,
                 is_live: r.get::<i64, _>(7) != 0,
                 started_at: r.get(8),
-                tool_summary_json: r.get(9),
-                token_usage_json: r.get(10),
-                user_prompt: r.get(11),
+                model: r.get(9),
+                effort: r.get(10),
+                tool_summary_json: r.get(11),
+                token_usage_json: r.get(12),
+                user_prompt: r.get(13),
             })
             .collect())
     }
@@ -1017,6 +1029,8 @@ mod tests {
             started_at: 10,
             ended_at: 20,
             cwd: Some("/work/at-turn".into()),
+            model: Some("gpt-test".into()),
+            effort: Some("ultra".into()),
             is_sidechain: false,
             interrupted: false,
             is_live: true,
@@ -1071,7 +1085,10 @@ mod tests {
         );
         let loc = store.node_location("codex:child:0").await.unwrap().unwrap();
         assert_eq!(loc.cwd.as_deref(), Some("/work/at-turn"));
-        assert_eq!(store.session_nodes("child").await.unwrap().len(), 1);
+        let stored_nodes = store.session_nodes("child").await.unwrap();
+        assert_eq!(stored_nodes.len(), 1);
+        assert_eq!(stored_nodes[0].model.as_deref(), Some("gpt-test"));
+        assert_eq!(stored_nodes[0].effort.as_deref(), Some("ultra"));
         let activities = store
             .agent_activities_for_node("codex:parent:0")
             .await
@@ -1196,6 +1213,8 @@ mod tests {
         assert!(session_columns.contains(&"agent_path".to_string()));
         assert!(session_columns.contains(&"agent_task".to_string()));
         assert!(node_columns.contains(&"cwd".to_string()));
+        assert!(node_columns.contains(&"model".to_string()));
+        assert!(node_columns.contains(&"effort".to_string()));
         assert_eq!(
             activity_pk,
             vec![

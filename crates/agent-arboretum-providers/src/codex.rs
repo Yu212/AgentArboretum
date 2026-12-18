@@ -120,6 +120,22 @@ struct TurnContextPayload<'a> {
 }
 
 #[derive(Debug, Deserialize)]
+struct ThreadSettingsAppliedPayload {
+    #[serde(default)]
+    thread_settings: Option<ThreadSettingsPayload>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ThreadSettingsPayload {
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default, alias = "effort")]
+    reasoning_effort: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct SessionSource {
     #[serde(default)]
     subagent: Option<SubagentSource>,
@@ -263,6 +279,10 @@ struct TurnState {
 
     cur_seq: u32,
     cur: Option<TurnBuilder>,
+    /// Latest turn_context values. A TurnBuilder snapshots these when the
+    /// user/delegated prompt establishes which task the turn belongs to.
+    active_model: Option<String>,
+    active_effort: Option<String>,
     pending_user_prompt: Option<String>,
     last_parent: Option<NodeId>,
     next_edge_kind: EdgeKind,
@@ -302,6 +322,8 @@ struct TurnBuilder {
     byte_start: u64,
     byte_end: u64,
     cwd: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
     user_prompt: Option<String>,
     searchable_text: String,
     tool_summary: ToolSummary,
@@ -324,6 +346,8 @@ impl TurnState {
             node_count: 0,
             cur_seq: 0,
             cur: None,
+            active_model: None,
+            active_effort: None,
             pending_user_prompt: None,
             last_parent: None,
             next_edge_kind: EdgeKind::Sequential,
@@ -450,16 +474,39 @@ impl TurnState {
         let Ok(p): Result<TurnContextPayload<'_>, _> = serde_json::from_str(payload.get()) else {
             return;
         };
+        self.apply_runtime_context(p.cwd, p.model, p.effort);
+    }
+
+    fn apply_runtime_context(
+        &mut self,
+        cwd: Option<&str>,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) {
+        let model = model.map(str::to_string);
+        let effort = effort.map(str::to_string);
+        // Each runtime record describes one task. Missing values are not
+        // inherited from the preceding task: an explicit default/null effort
+        // is genuinely unknown in the log and must remain visible as such.
+        self.active_model = model.clone();
+        self.active_effort = effort.clone();
         if let Some(s) = self.session.as_mut() {
-            if let Some(cwd) = p.cwd {
+            if let Some(cwd) = cwd {
                 s.cwd = Some(cwd.to_string());
             }
-            if let Some(model) = p.model {
-                s.model = Some(model.to_string());
+            if model.is_some() {
+                s.model = model.clone();
             }
-            if let Some(effort) = p.effort {
-                s.effort = Some(effort.to_string());
+            if effort.is_some() {
+                s.effort = effort.clone();
             }
+        }
+        // Subagent activation can create an empty builder before its first
+        // turn_context arrives. Do not rewrite a completed previous turn that
+        // is merely waiting to be flushed at the next user prompt.
+        if let Some(turn) = self.cur.as_mut().filter(|turn| turn.user_prompt.is_none()) {
+            turn.model = self.active_model.clone();
+            turn.effort = self.active_effort.clone();
         }
     }
 
@@ -643,6 +690,8 @@ impl TurnState {
             if let Some(task) = task {
                 if let Some(b) = self.cur.as_mut() {
                     if b.user_prompt.is_none() {
+                        b.model = self.active_model.clone();
+                        b.effort = self.active_effort.clone();
                         b.user_prompt = Some(task.clone());
                     }
                     append_capped(&mut b.searchable_text, &task, SEARCHABLE_CAP);
@@ -671,6 +720,8 @@ impl TurnState {
             .is_some_and(|b| matches!(b.kind, NodeKind::Turn) && b.user_prompt.is_none())
         {
             if let Some(b) = self.cur.as_mut() {
+                b.model = self.active_model.clone();
+                b.effort = self.active_effort.clone();
                 b.user_prompt = Some(prompt.clone());
                 append_capped(&mut b.searchable_text, &prompt, SEARCHABLE_CAP);
             }
@@ -757,6 +808,19 @@ impl TurnState {
                     b.byte_end = line_end;
                 }
             }
+            "thread_settings_applied" => {
+                if let Ok(payload) =
+                    serde_json::from_str::<ThreadSettingsAppliedPayload>(payload.get())
+                {
+                    if let Some(settings) = payload.thread_settings {
+                        self.apply_runtime_context(
+                            settings.cwd.as_deref(),
+                            settings.model.as_deref(),
+                            settings.reasoning_effort.as_deref(),
+                        );
+                    }
+                }
+            }
             "task_started" => {
                 self.side_task_started = true;
                 self.task_in_progress = true;
@@ -824,6 +888,8 @@ impl TurnState {
                     started_at: ts,
                     ended_at: ts,
                     cwd: self.session.as_ref().and_then(|s| s.cwd.clone()),
+                    model: None,
+                    effort: None,
                     is_sidechain: false,
                     interrupted: false,
                     is_live: false,
@@ -960,6 +1026,8 @@ impl TurnState {
             started_at: ts,
             ended_at: ts,
             cwd: self.session.as_ref().and_then(|s| s.cwd.clone()),
+            model: None,
+            effort: None,
             is_sidechain: false,
             interrupted: false,
             is_live: false,
@@ -991,6 +1059,8 @@ impl TurnState {
             byte_start: line_start,
             byte_end: line_end,
             cwd: self.session.as_ref().and_then(|s| s.cwd.clone()),
+            model: self.active_model.clone(),
+            effort: self.active_effort.clone(),
             user_prompt,
             searchable_text: String::new(),
             tool_summary: ToolSummary::default(),
@@ -1040,6 +1110,8 @@ impl TurnState {
             started_at: b.started_at,
             ended_at: b.ended_at,
             cwd: b.cwd,
+            model: b.model,
+            effort: b.effort,
             is_sidechain: false,
             interrupted: b.interrupted,
             is_live: false,
@@ -1302,6 +1374,8 @@ pub fn merge_codex_segments(mut parts: Vec<CodexParseOutput>) -> CodexParseOutpu
                     started_at: segment.created_at,
                     ended_at: segment.created_at,
                     cwd: session.cwd.clone(),
+                    model: None,
+                    effort: None,
                     is_sidechain: false,
                     interrupted: false,
                     is_live: false,
@@ -1792,6 +1866,38 @@ mod tests {
     }
 
     #[test]
+    fn snapshots_model_and_effort_per_turn() {
+        let path = write_rollout(
+            "per-turn-runtime",
+            &[
+                json!({"timestamp":"2026-08-12T00:00:00Z","type":"session_meta","payload":{"id":"session","cwd":"/work","thread_source":"user"}}),
+                json!({"timestamp":"2026-08-12T00:00:01Z","type":"event_msg","payload":{"type":"task_started"}}),
+                json!({"timestamp":"2026-08-12T00:00:02Z","type":"turn_context","payload":{"model":"gpt-a","effort":"high"}}),
+                json!({"timestamp":"2026-08-12T00:00:03Z","type":"event_msg","payload":{"type":"user_message","message":"first"}}),
+                json!({"timestamp":"2026-08-12T00:00:04Z","type":"event_msg","payload":{"type":"task_complete"}}),
+                json!({"timestamp":"2026-08-12T00:01:01Z","type":"event_msg","payload":{"type":"task_started"}}),
+                json!({"timestamp":"2026-08-12T00:01:02Z","type":"event_msg","payload":{"type":"thread_settings_applied","thread_settings":{"cwd":"/work/next","model":"gpt-b","reasoning_effort":"xhigh"}}}),
+                json!({"timestamp":"2026-08-12T00:01:03Z","type":"event_msg","payload":{"type":"user_message","message":"second"}}),
+                json!({"timestamp":"2026-08-12T00:01:04Z","type":"event_msg","payload":{"type":"task_complete"}}),
+                json!({"timestamp":"2026-08-12T00:02:01Z","type":"event_msg","payload":{"type":"task_started"}}),
+                json!({"timestamp":"2026-08-12T00:02:02Z","type":"event_msg","payload":{"type":"thread_settings_applied","thread_settings":{"model":"gpt-c","reasoning_effort":null}}}),
+                json!({"timestamp":"2026-08-12T00:02:03Z","type":"event_msg","payload":{"type":"user_message","message":"third"}}),
+                json!({"timestamp":"2026-08-12T00:02:04Z","type":"event_msg","payload":{"type":"task_complete"}}),
+            ],
+        );
+        let out = parse_codex_file(&path, 0).unwrap();
+        std::fs::remove_file(path).ok();
+
+        assert_eq!(out.nodes.len(), 3);
+        assert_eq!(out.nodes[0].model.as_deref(), Some("gpt-a"));
+        assert_eq!(out.nodes[0].effort.as_deref(), Some("high"));
+        assert_eq!(out.nodes[1].model.as_deref(), Some("gpt-b"));
+        assert_eq!(out.nodes[1].effort.as_deref(), Some("xhigh"));
+        assert_eq!(out.nodes[2].model.as_deref(), Some("gpt-c"));
+        assert_eq!(out.nodes[2].effort, None);
+    }
+
+    #[test]
     fn side_chat_starts_after_task_started_not_injected_boundary() {
         let path = write_rollout(
             "side-structural-boundary",
@@ -1832,6 +1938,8 @@ mod tests {
         );
         let out = parse_codex_file(&path, 0).unwrap();
         std::fs::remove_file(path).ok();
+        assert_eq!(out.nodes[0].model.as_deref(), Some("gpt-test"));
+        assert_eq!(out.nodes[0].effort.as_deref(), Some("ultra"));
         let s = out.session.unwrap();
         assert_eq!(s.thread_source.as_deref(), Some("subagent"));
         assert_eq!(s.parent_thread_id.as_deref(), Some("parent"));
@@ -1872,6 +1980,8 @@ mod tests {
             node.user_prompt.as_deref(),
             Some("Inspect only the parser boundary")
         );
+        assert_eq!(node.model.as_deref(), Some("gpt-test"));
+        assert_eq!(node.effort.as_deref(), Some("ultra"));
         assert_eq!(node.tool_summary.counts.get("exec_command"), Some(&1));
         assert!(!node.searchable_text.contains("copied parent"));
         let visible_raw = String::from_utf8_lossy(

@@ -456,6 +456,8 @@ pub struct NodeView {
     /// True for the live tip of its session — what `resume` would land on.
     pub is_live: bool,
     pub started_at: Option<i64>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
     pub tools: Vec<(String, u32)>,
     /// Token accounting for the turn, when reported by the provider.
     pub usage: Option<TokenUsage>,
@@ -773,6 +775,8 @@ fn node_row_to_view(n: NodeRow, session_id: String) -> NodeView {
         interrupted: n.interrupted,
         is_live: n.is_live,
         started_at: n.started_at,
+        model: n.model,
+        effort: n.effort,
         tools: parse_tool_summary(n.tool_summary_json.as_deref()),
         usage: n
             .token_usage_json

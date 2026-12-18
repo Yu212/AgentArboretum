@@ -193,6 +193,7 @@ struct TurnBuilder {
     searchable_text: String,
     tool_summary: ToolSummary,
     cwd: Option<String>,
+    model: Option<String>,
     is_sidechain: bool,
     interrupted: bool,
     primary_uuid: String,
@@ -496,6 +497,7 @@ impl ClaudeState {
             searchable_text: initial_search,
             tool_summary: ToolSummary::default(),
             cwd: ev.cwd.map(str::to_string),
+            model: None,
             is_sidechain,
             interrupted: false,
             primary_uuid: primary_uuid.clone(),
@@ -580,6 +582,7 @@ impl ClaudeState {
 
     fn on_assistant(&mut self, ev: ClaudeRawEvent<'_>, ts: i64, line_end: u64, is_fork_copy: bool) {
         let (_kind, _text, summary) = Self::message_content_kind(ev.message);
+        let model = parse_assistant_model(ev.message);
         let usage = parse_assistant_usage(ev.message);
         if let Some(b) = self.cur.as_mut() {
             let extra = collect_search_text(ev.message);
@@ -600,10 +603,18 @@ impl ClaudeState {
                 *acc = u;
                 acc.output += prev_output;
             }
+            if model.is_some() {
+                b.model = model.clone();
+            }
             if ts != 0 {
                 b.ended_at = ts;
             }
             b.byte_end = line_end;
+        }
+        if model.is_some() {
+            if let Some(session) = self.session.as_mut() {
+                session.model = model;
+            }
         }
         if let Some(u) = ev.uuid.map(str::to_string) {
             self.record_uuid(u, is_fork_copy);
@@ -634,6 +645,8 @@ impl ClaudeState {
             cwd: b
                 .cwd
                 .or_else(|| self.session.as_ref().and_then(|s| s.cwd.clone())),
+            model: b.model,
+            effort: None,
             is_sidechain: b.is_sidechain,
             interrupted: b.interrupted,
             is_live: false,
@@ -726,6 +739,11 @@ fn parse_assistant_usage(msg: Option<&RawValue>) -> Option<TokenUsage> {
         context_used: input + cached + u.output_tokens,
         context_window: claude_context_window(meta.model.as_deref()),
     })
+}
+
+fn parse_assistant_model(msg: Option<&RawValue>) -> Option<String> {
+    let raw = msg?;
+    serde_json::from_str::<MessageMeta>(raw.get()).ok()?.model
 }
 
 /// Claude's JSONL doesn't record the context window and the model id doesn't

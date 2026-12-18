@@ -115,6 +115,7 @@ export function DetailPanel() {
           nodeId={selectedNodeId!}
           allowResume={selectedNode.is_live}
         />
+        {selectedNode.kind === "turn" && <NodeRuntimeMeta node={selectedNode} />}
         <div style={{ flex: 1, minHeight: 0 }}>
           <DetailTabs key={selectedNodeId} nodeId={selectedNodeId!} />
         </div>
@@ -140,6 +141,7 @@ export function DetailPanel() {
         <KV k="provider" v={s.provider} />
         <KV k="cwd" v={s.cwd ?? "—"} mono />
         <KV k="nodes" v={String(s.node_count)} />
+        <ModelEffortBand nodes={s.nodes} />
         {s.last_prompt && (
           <CollapsiblePrompt
             key={`last-prompt:${s.session_id}`}
@@ -221,6 +223,7 @@ export function DetailPanel() {
         v={`${mainSessions}${sideSessions > 0 ? ` + ${sideSessions} side` : ""}`}
       />
       <KV k="nodes" v={String(tree.nodes.length)} />
+      <ModelEffortBand nodes={tree.nodes} />
       <TreeCwd sessions={tree.sessions} />
       <ResumePointLinks
         entries={liveByTree}
@@ -466,6 +469,166 @@ function KV({ k, v, mono }: { k: string; v: string; mono?: boolean }) {
   );
 }
 
+function NodeRuntimeMeta({ node }: { node: NodeView }) {
+  return (
+    <div
+      style={{
+        background: C.bgRaised,
+        border: `1px solid ${C.border}`,
+        borderRadius: 4,
+        padding: "5px 8px",
+        display: "flex",
+        alignItems: "center",
+        gap: 7,
+        minWidth: 0,
+        fontSize: 10,
+      }}
+    >
+      <span style={runtimeLabelStyle}>MODEL</span>
+      <code style={runtimeValueStyle}>{knownValue(node.model)}</code>
+      <span style={{ width: 1, height: 11, background: C.border, flexShrink: 0 }} />
+      <span style={runtimeLabelStyle}>EFFORT</span>
+      <code style={runtimeValueStyle}>{knownValue(node.effort)}</code>
+      <span style={{ width: 1, height: 11, background: C.border, flexShrink: 0 }} />
+      <span style={runtimeLabelStyle}>TIME</span>
+      <code style={{ ...runtimeValueStyle, flex: "0 0 auto" }}>
+        {absoluteDateTime(node.started_at)}
+      </code>
+    </div>
+  );
+}
+
+interface RuntimeShare {
+  key: string;
+  model: string;
+  effort: string;
+  count: number;
+  color: string;
+}
+
+function ModelEffortBand({ nodes }: { nodes: NodeView[] }) {
+  const turns = nodes.filter((node) => node.kind === "turn");
+  if (turns.length === 0) return null;
+
+  const counts = new Map<string, Omit<RuntimeShare, "count" | "color"> & { count: number }>();
+  for (const node of turns) {
+    const model = knownValue(node.model);
+    const effort = knownValue(node.effort);
+    const key = `${model}\u0000${effort}`;
+    const current = counts.get(key);
+    if (current) current.count += 1;
+    else counts.set(key, { key, model, effort, count: 1 });
+  }
+  const shares: RuntimeShare[] = [...counts.values()]
+    .sort((a, b) => b.count - a.count || a.key.localeCompare(b.key))
+    .map((entry) => ({ ...entry, color: runtimeColor(entry.key) }));
+
+  return (
+    <div>
+      <div style={kvLabel}>model / effort</div>
+      <div
+        style={{
+          height: 12,
+          width: "100%",
+          display: "flex",
+          overflow: "hidden",
+          background: C.bgInput,
+          border: `1px solid ${C.border}`,
+          boxSizing: "border-box",
+        }}
+      >
+        {shares.map((share) => (
+          <div
+            key={share.key}
+            title={`${share.model} · ${share.effort}: ${share.count} / ${turns.length}`}
+            style={{
+              width: `${(share.count / turns.length) * 100}%`,
+              height: "100%",
+              background: share.color,
+            }}
+          />
+        ))}
+      </div>
+      <div style={{ display: "flex", flexDirection: "column", gap: 3, marginTop: 6 }}>
+        {shares.map((share) => {
+          const percentage = (share.count / turns.length) * 100;
+          return (
+            <div
+              key={share.key}
+              style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}
+            >
+              <span
+                style={{ width: 8, height: 8, flex: "0 0 auto", background: share.color }}
+              />
+              <code
+                style={{
+                  flex: 1,
+                  minWidth: 0,
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                  color: C.textMuted,
+                  fontFamily: MONO,
+                  fontSize: 10,
+                }}
+              >
+                {share.model} · {share.effort}
+              </code>
+              <span
+                style={{
+                  flex: "0 0 auto",
+                  color: C.textDim,
+                  fontSize: 10,
+                  fontVariantNumeric: "tabular-nums",
+                }}
+              >
+                {share.count} · {formatPercentage(percentage)}
+              </span>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+function knownValue(value: string | null): string {
+  const trimmed = value?.trim();
+  return trimmed || "unknown";
+}
+
+function absoluteDateTime(timestamp: number | null): string {
+  if (timestamp == null || timestamp <= 0) return "unknown";
+  const date = new Date(timestamp);
+  if (Number.isNaN(date.getTime())) return "unknown";
+  const pad = (value: number) => String(value).padStart(2, "0");
+  return `${date.getFullYear()}/${pad(date.getMonth() + 1)}/${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
+function formatPercentage(value: number): string {
+  return `${value >= 10 || Number.isInteger(value) ? value.toFixed(0) : value.toFixed(1)}%`;
+}
+
+function runtimeColor(key: string): string {
+  if (key === "unknown\u0000unknown") return "#566071";
+  const palette = [
+    "#5f769f",
+    "#5d8874",
+    "#806b96",
+    "#917052",
+    "#527f8d",
+    "#8c626d",
+    "#727b55",
+    "#686e91",
+  ];
+  let hash = 2166136261;
+  for (let index = 0; index < key.length; index += 1) {
+    hash ^= key.charCodeAt(index);
+    hash = Math.imul(hash, 16777619);
+  }
+  return palette[(hash >>> 0) % palette.length];
+}
+
 function CollapsiblePrompt({
   text,
   label,
@@ -561,6 +724,23 @@ const kvLabel: React.CSSProperties = {
   textTransform: "uppercase",
   letterSpacing: 0.5,
   marginBottom: 4,
+};
+
+const runtimeLabelStyle: React.CSSProperties = {
+  color: C.textDimmer,
+  letterSpacing: 0.4,
+  flexShrink: 0,
+};
+
+const runtimeValueStyle: React.CSSProperties = {
+  flex: "0 1 auto",
+  minWidth: 0,
+  overflow: "hidden",
+  textOverflow: "ellipsis",
+  whiteSpace: "nowrap",
+  color: C.textMuted,
+  fontFamily: MONO,
+  fontSize: 10,
 };
 
 const relationButtonStyle: React.CSSProperties = {
